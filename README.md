@@ -17,6 +17,7 @@
 <p align="center">
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%2F%2011-1B4A80?style=flat-square">
   <img alt="macOS 11+" src="https://img.shields.io/badge/macOS-11%2B%20·%20Apple%20芯片%20%2F%20Intel-1B1712?style=flat-square">
+  <img alt="Linux" src="https://img.shields.io/badge/Linux-AppImage%20%2F%20DEB%20%2F%20RPM-2F6F4E?style=flat-square">
   <img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-C63E1F?style=flat-square">
   <img alt="Tauri 2 + Rust" src="https://img.shields.io/badge/Tauri%202-Rust%20%2B%20React-6B5F4E?style=flat-square">
 </p>
@@ -33,7 +34,7 @@
 
 QQ、网易 163/126、Gmail、Outlook、iCloud、企业邮箱和任何支持 IMAP 的邮箱。所有账号按时间排在一起，每个账号一个颜色；回信时自动用收信的那个身份发出，不会用错邮箱。
 
-Gmail 和 Outlook 支持**一键登录**（浏览器里授权，不用填密码）。软件默认跟随系统代理连接邮件服务器，国内用 Gmail 不用开全局；系统代理不稳定时，也可以在「设置 → 通用 → 代理」里自己填代理地址，或者选不用代理。
+Gmail 和 Outlook 支持**一键登录**（浏览器里授权，不用填密码）。软件默认实时跟随系统代理连接邮件服务器和 AI 接口，国内用 Gmail / OpenAI 不用开全局；系统代理不稳定时，也可以在「设置 → 通用 → 代理」里自己填代理地址，或者选不用代理。
 
 ### AI 批注：打开之前就知道这封信要干嘛
 
@@ -62,6 +63,7 @@ Gmail 和 Outlook 支持**一键登录**（浏览器里授权，不用填密码�
 - 换个语气（专业 / 友好 / 简洁）重写，润色、翻译、缩短一半
 - **要点核对**：对照来信的要点，检查回复有没有漏掉数量、条款、日期
 - 支持 Markdown，发送时自动排版；点发送后几秒内可以撤销
+- **富文本签名**：支持 Markdown / HTML 排版和插入图片，按发件邮箱自动切换，某一封也可以点「这封不带」
 - **AI 只起草，从不替你发信**
 
 ### 待办：从邮件里来，回到邮件里去
@@ -80,6 +82,7 @@ AI 从邮件里提出来的待办和你自己加的放在一起，按今天、�
 | **稍后处理** | 把邮件暂时收起来，到点再出现 |
 | **会话视图** | 同一来回的邮件在列表里合成一行，点开按时间看整串；回复、归档、删除仍只针对单封（默认关闭，在「设置 → 通用」打开） |
 | **邮件规则** | 新邮件到达收件箱时，按发件人、收件人、主题、有没有附件自动移动到文件夹、归档、移到垃圾邮件、标为已读或重点；规则在本机执行，不会删除邮件，也不会自动发信 |
+| **批量与文件夹管理** | 支持 Shift 连选与全选列表（最多 5000 封），批量归档、标已读 / 未读、移动或删除；侧栏可直接新建、建子文件夹、重命名和删除文件夹 |
 | **验证码** | 收到验证码邮件时，通知里直接显示验证码，打开邮件可一键复制；本机识别，不经过 AI |
 | **问邮箱** | 在搜索框里直接提问，比如「上次给 Marco 报的价是多少？」，AI 从你的邮件里找答案并标出处 |
 | **深色模式** | 跟随系统，或者手动切换；Windows 11 上有磨砂玻璃效果 |
@@ -89,7 +92,7 @@ AI 从邮件里提出来的待办和你自己加的放在一起，按今天、�
 
 ### 省资源
 
-安装包：Windows 约 3 MB，macOS 约 10 MB。界面用系统自带的网页组件显示，不在安装包里另带一个浏览器。
+安装包：Windows 约 3.6 MB，macOS 约 11 MB，Linux（DEB / RPM）约 5.5 MB（通用免安装 AppImage 约 82 MB）。界面用系统自带的网页组件显示，不在安装包里另带一个浏览器。
 
 每个账号只保持一条连接，有新邮件时由服务器推送过来，软件不会反复去查。空闲时 CPU 几乎为零。关掉窗口会缩到托盘，后台照常收信，界面占的内存同时让系统收回。
 
@@ -103,7 +106,7 @@ Windows 任务管理器里的内存（作者日常使用，Windows 11，2026 年
 
 ## 隐私
 
-- 邮件、设置、待办**只存在你的电脑上**；密码、登录授权、AI 密钥存在系统的凭据管理器（Windows 凭据管理器 / macOS 钥匙串）
+- 邮件、设置、待办**只存在你的电脑上**；密码、登录授权、AI 密钥存在系统的凭据管理器（Windows 凭据管理器 / macOS 钥匙串 / Linux 系统密钥环）
 - 软件只连接：你的邮件服务器、一键登录时谷歌 / 微软的登录服务、**你自己配置的 AI 接口**、检查更新的地址
 - 没有账号体系，没有统计，没有广告
 - 可以按账号关掉 AI：这个账号的邮件一封都不会发给模型
@@ -133,9 +136,13 @@ Windows 任务管理器里的内存（作者日常使用，Windows 11，2026 年
 |---|---|
 | Windows 10/11（64 位） | `KojooMail_版本号_x64-setup.exe` |
 | macOS 11 及以上（Apple 芯片和 Intel 芯片通用） | `KojooMail_版本号_universal.dmg` |
+| Linux（x86_64 通用免安装，测试版） | `KojooMail_版本号_amd64.AppImage` |
+| Linux Debian / Ubuntu（x86_64，测试版） | `KojooMail_版本号_amd64.deb` |
+| Linux Fedora / RHEL / openSUSE（x86_64，测试版） | `KojooMail_版本号_x86_64.rpm` |
 
-软件有新版本时会提示你，点一下就能更新。
+Windows 和 macOS 版有新版本时会提示你，点一下就能更新。
 
+> Linux 版目前为测试体验版（基于 Ubuntu 22.04 / glibc 2.35 构建，兼容主流发行版），暂未开启自动更新，也暂未内置 Gmail / Outlook 一键登录（请先使用密码或应用专用密码登录），欢迎在 [#1](https://github.com/ekoouu/kojoomail/issues/1) 反馈使用体验。
 > macOS 版暂时没有苹果开发者签名，第一次打开要去「系统设置 → 隐私与安全性」点「仍要打开」。
 > Windows 版暂时没有代码签名，安装时如果弹出「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」。
 
@@ -148,6 +155,7 @@ npm ci
 npm run tauri dev                  # 开发模式
 bash scripts/build-installer.sh    # Windows 安装包
 bash scripts/build-mac.sh          # macOS（在 Mac 上跑）
+bash scripts/build-linux.sh        # Linux（AppImage / DEB / RPM）
 ```
 
 - Gmail / Outlook 一键登录需要你自己申请客户端 ID，见 [docs/oauth-setup.md](docs/oauth-setup.md)；不申请也能编译，Gmail 用应用专用密码登录
@@ -173,7 +181,7 @@ bash scripts/build-mac.sh          # macOS（在 Mac 上跑）
 
 感谢 [LINUX DO](https://linux.do) 社区，项目最早在这里分享和收集反馈。
 
-感谢贡献代码的朋友：[@Birdy0109](https://github.com/Birdy0109)、[@Luxciax](https://github.com/Luxciax)。
+感谢贡献代码的朋友：[@Birdy0109](https://github.com/Birdy0109)、[@Luxciax](https://github.com/Luxciax)、[@iamsxm](https://github.com/iamsxm)。
 
 ## 许可证
 

@@ -17,6 +17,7 @@
 <p align="center">
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%2F%2011-1B4A80?style=flat-square">
   <img alt="macOS 11+" src="https://img.shields.io/badge/macOS-11%2B%20·%20Apple%20silicon%20%2F%20Intel-1B1712?style=flat-square">
+  <img alt="Linux" src="https://img.shields.io/badge/Linux-AppImage%20%2F%20DEB%20%2F%20RPM-2F6F4E?style=flat-square">
   <img alt="License AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-C63E1F?style=flat-square">
   <img alt="Tauri 2 + Rust" src="https://img.shields.io/badge/Tauri%202-Rust%20%2B%20React-6B5F4E?style=flat-square">
 </p>
@@ -35,7 +36,7 @@ It is a desktop app, and your mail stays on your own computer. The AI uses your 
 
 Gmail, Outlook, iCloud, QQ Mail, NetEase 163/126, company mail and any account that supports IMAP. All accounts share one timeline, each with its own color. Replies go out from the address the email was sent to, so you never answer from the wrong account.
 
-Gmail and Outlook support **one-click sign-in** (you authorize in the browser; no password to type). The app follows your system proxy when it connects to mail servers by default; if the system proxy is unreliable, you can enter your own proxy address or turn the proxy off in Settings → General → Proxy.
+Gmail and Outlook support **one-click sign-in** (you authorize in the browser; no password to type). The app follows your system proxy in real time for both mail servers and AI endpoints by default; if the system proxy is unreliable, you can enter your own proxy address or turn the proxy off in Settings → General → Proxy.
 
 ### AI notes: know what an email wants before you open it
 
@@ -46,7 +47,7 @@ The AI reads every new email and writes a note at the top:
 - **A one-line summary** and a category: inquiry, to-do, bill, notification, newsletter, personal
 - **Key facts as cards**: quantity, price, trade terms, payment terms, deadlines, all in one view instead of buried in a long email
 - **To-dos**: anything the email asks you to do, listed with its due date
-- **A suggested reply**, drafted in the sender's language (English in, English out); click "填入回复" (Use reply) to edit it
+- **A suggested reply**, drafted in the sender's language (English in, English out); click "Use reply" to edit it
 - **Translation**: click "Translate to English" above the body; the original layout and links are kept and you can switch back any time. It only runs when you click, and translations are cached
 
 Notifications and newsletters are sorted by local rules without calling the model, so they cost you nothing.
@@ -64,6 +65,7 @@ What to reply to, what to pay and what to follow up on today, plus a short AI-wr
 - Rewrite in a different tone (professional, friendly, concise), polish, translate, or cut it in half
 - **Fact check**: compares your reply with the key facts of the incoming email and flags any quantity, term or date you missed
 - Write in Markdown and it is formatted when sent; you can undo for a few seconds after clicking Send
+- **Rich signatures**: supports Markdown / HTML and inline images, switches automatically with the sending account, and can be omitted on individual emails
 - **The AI only drafts. It never sends anything for you.**
 
 ### To-dos: from your mail, back to your mail
@@ -82,6 +84,7 @@ To-dos the AI pulls out of your emails sit next to the ones you add yourself, gr
 | **Snooze** | Put an email away and have it come back at the time you choose |
 | **Conversation view** | Emails from the same thread collapse into one row; open it to read the whole thread in order. Reply, archive and delete still act on a single email (off by default; turn it on in Settings → General) |
 | **Mail rules** | When new mail arrives in the inbox, move it to a folder, archive it, move it to spam, or mark it read or important, based on sender, recipient, subject or attachments. Rules run on your computer; they never delete mail or send anything |
+| **Bulk actions & folders** | Shift-select or select the whole list (up to 5,000 messages) to archive, mark read/unread, move or delete in bulk; create, nest, rename and delete folders right from the sidebar |
 | **Verification codes** | The notification shows the code directly, and you can copy it with one click when you open the email. Detected locally, never sent to AI |
 | **Ask your mailbox** | Type a question in the search box, such as "What price did I quote Marco last time?", and the AI answers from your mail with sources |
 | **Dark mode** | Follows the system or set it yourself; frosted-glass effect on Windows 11 |
@@ -91,7 +94,7 @@ To-dos the AI pulls out of your emails sit next to the ones you add yourself, gr
 
 ### Light on resources
 
-Installer size: about 3 MB on Windows and about 10 MB on macOS. The interface is drawn by the web view built into the operating system, so the installer doesn't carry a browser of its own.
+Installer size: about 3.6 MB on Windows, about 11 MB on macOS, and about 5.5 MB on Linux (DEB / RPM; portable AppImage is about 82 MB). The interface is drawn by the web view built into the operating system, so the installer doesn't carry a browser of its own.
 
 Each account keeps a single connection, and the server pushes new mail to it, so the app doesn't keep checking. CPU use is close to zero when idle. Closing the window sends the app to the tray, where it keeps receiving mail and hands the interface's memory back to the system.
 
@@ -105,7 +108,7 @@ Memory in Windows Task Manager (the author's daily setup, Windows 11, measured N
 
 ## Privacy
 
-- Mail, settings and to-dos are **stored only on your computer**. Passwords, sign-in tokens and AI keys go into the system credential store (Windows Credential Manager / macOS Keychain).
+- Mail, settings and to-dos are **stored only on your computer**. Passwords, sign-in tokens and AI keys go into the system credential store (Windows Credential Manager / macOS Keychain / Linux system keyring via Secret Service).
 - The app only connects to: your mail servers, Google's or Microsoft's sign-in service when you use one-click sign-in, **the AI endpoint you configure**, and the update server.
 - No accounts, no analytics, no ads.
 - AI can be switched off per account; no email from that account is ever sent to a model.
@@ -113,7 +116,7 @@ Memory in Windows Task Manager (the author's daily setup, Windows 11, measured N
 
 ## Setting up AI
 
-Open Settings → AI & Models (设置 → AI 与模型), pick a provider and paste your own API key. Any OpenAI-compatible service works. DeepSeek, Qwen, Kimi and OpenAI are built-in presets; for any other compatible endpoint, including a model you host yourself, just enter its URL. There is a daily analysis limit that you can adjust.
+Open Settings → AI & models, pick a provider and paste your own API key. Any OpenAI-compatible service works. DeepSeek, Qwen, Kimi and OpenAI are built-in presets; for any other compatible endpoint, including a model you host yourself, just enter its URL. There is a daily analysis limit that you can adjust.
 
 Under "Custom instructions" you can describe your preferences, such as the tone of replies, how to address people and what to pay attention to. The AI takes them into account when it writes notes, drafts replies and follow-ups.
 
@@ -135,9 +138,13 @@ Get the latest version from **[Releases](https://github.com/ekoouu/kojoomail/rel
 |---|---|
 | Windows 10/11 (64-bit) | `KojooMail_<version>_x64-setup.exe` |
 | macOS 11 or later (Apple silicon and Intel) | `KojooMail_<version>_universal.dmg` |
+| Linux (x86_64 AppImage, Preview) | `KojooMail_<version>_amd64.AppImage` |
+| Linux Debian / Ubuntu (x86_64, Preview) | `KojooMail_<version>_amd64.deb` |
+| Linux Fedora / RHEL / openSUSE (x86_64, Preview) | `KojooMail_<version>_x86_64.rpm` |
 
-The app tells you when a new version is available, and one click updates it.
+On Windows and macOS, the app tells you when a new version is available, and one click updates it.
 
+> Linux builds are an initial preview (built on Ubuntu 22.04 / glibc 2.35 for broad distro compatibility). Auto-update and one-click Gmail/Outlook OAuth aren't bundled yet—please sign in with a password or app password and share feedback in [#1](https://github.com/ekoouu/kojoomail/issues/1).
 > The macOS build isn't signed with an Apple Developer ID yet. The first time you open it, go to System Settings → Privacy & Security and click "Open Anyway".
 > The Windows build isn't code-signed yet. If "Windows protected your PC" appears during installation, click "More info → Run anyway".
 
@@ -150,6 +157,7 @@ npm ci
 npm run tauri dev                  # development mode
 bash scripts/build-installer.sh    # Windows installer
 bash scripts/build-mac.sh          # macOS (run on a Mac)
+bash scripts/build-linux.sh        # Linux (AppImage / DEB / RPM)
 ```
 
 - One-click sign-in for Gmail and Outlook needs your own OAuth client IDs; see [docs/oauth-setup.md](docs/oauth-setup.md). It builds without them, and Gmail then signs in with an app password.
@@ -175,7 +183,7 @@ See the [roadmap](https://github.com/ekoouu/kojoomail/issues/6) for what's plann
 
 Thanks to the [LINUX DO](https://linux.do) community, where this project was first shared and got its early feedback.
 
-Thanks to everyone who has contributed code: [@Birdy0109](https://github.com/Birdy0109) and [@Luxciax](https://github.com/Luxciax).
+Thanks to everyone who has contributed code: [@Birdy0109](https://github.com/Birdy0109), [@Luxciax](https://github.com/Luxciax) and [@iamsxm](https://github.com/iamsxm).
 
 ## License
 
