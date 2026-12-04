@@ -84,11 +84,31 @@ pub fn os_build() -> String {
         let get = |n: &str| k.as_ref().ok().and_then(|k| k.get_string(n).ok()).unwrap_or_default();
         format!("Windows build {} ({})", get("CurrentBuildNumber"), get("DisplayVersion"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         let v = std::process::Command::new("sw_vers").arg("-productVersion").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         format!("macOS {v}")
     }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|s| parse_os_release(&s))
+            .unwrap_or_else(|| "Linux".into())
+    }
+}
+
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn parse_os_release(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("PRETTY_NAME=") {
+            let clean = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 启动失败：记日志、弹框说明原因
@@ -113,5 +133,14 @@ fn alert(text: &str) {
         let _ = std::process::Command::new("osascript").args(["-e", &format!("display alert \"Kojoo Mail\" message \"{t}\" as critical")]).status();
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    eprintln!("{text}");
+    {
+        eprintln!("{text}");
+        let shown = std::process::Command::new("zenity")
+            .args(["--error", "--title=Kojoo Mail", &format!("--text={text}")])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !shown {
+            let _ = std::process::Command::new("kdialog").args(["--error", text, "--title", "Kojoo Mail"]).status();
+        }
+    }
 }

@@ -7,7 +7,7 @@ import { api, errText, on, type MsgFull, type MsgLite } from '../lib/api'
 import { addrText, fullTime, shortTime, size } from '../lib/format'
 import { Avatar, Empty, Kojoo, Loader, TipText, useMenu } from '../ui'
 import { laterOptions, mailMenu } from './MailList'
-import { IS_MAC } from '../lib/platform'
+import { IS_WEBKIT, keyText } from '../lib/platform'
 import { L, EN, catLabel } from '../lib/i18n'
 
 export default function Reader() {
@@ -377,7 +377,7 @@ const unwrap = (url: string) => {
   try { return decodeURIComponent(url.slice(MAC_LINK.length)) } catch { return '' }
 }
 const sameUrl = (a: string, b: string) => { try { return new URL(a).href === new URL(b).href } catch { return a === b } }
-if (IS_MAC) {
+if (IS_WEBKIT) {
   on<string>('mail-link', (url) => {
     for (const get of linkDocs) {
       const hits = Array.from(get()?.querySelectorAll<HTMLAnchorElement>('a[href], area[href]') ?? []).filter((a) => sameUrl(a.href, url))
@@ -402,9 +402,9 @@ function printMail(m: MsgFull) {
 ${m.to.length ? `<div>${L('收件人：', 'To: ')}${m.to.map(who).join(L('，', ', '))}</div>` : ''}${m.cc.length ? `<div>${L('抄送：', 'Cc: ')}${m.cc.map(who).join(L('，', ', '))}</div>` : ''}
 <div>${L('时间：', 'Date: ')}${esc(fullTime(m.date))}</div></div>`
   const body = m.html || `<html><body><pre style="font:14px/1.7 'Segoe UI','Microsoft YaHei',sans-serif;white-space:pre-wrap">${esc(m.text)}</pre></body></html>`
-  if (IS_MAC) {
-    // WKWebView 里页面调不出打印：在浏览器里打开，那边 ⌘P（提示条打印时不出现）
-    const tip = `<div class="kjm-tip" style="font:13px -apple-system,sans-serif;background:#FFF6D6;padding:8px 12px;margin-bottom:12px;border-radius:6px">${L('按 ⌘P 打印这封邮件', 'Press ⌘P to print this email')}</div><style>@media print{.kjm-tip{display:none}}</style>`
+  if (IS_WEBKIT) {
+    // WKWebView / WebKitGTK 里隐藏 iframe 调不出打印：在默认浏览器里打开打印（提示条打印时不出现）
+    const tip = `<div class="kjm-tip" style="font:13px -apple-system,system-ui,sans-serif;background:#FFF6D6;padding:8px 12px;margin-bottom:12px;border-radius:6px">${keyText(L('按 Ctrl P 打印这封邮件', 'Press Ctrl P to print this email'))}</div><style>@media print{.kjm-tip{display:none}}</style>`
     api.printHtml(mailDoc(body, false, tip + head)).catch(() => {})
     return
   }
@@ -508,9 +508,9 @@ function MailBody({ m }: { m: MsgFull }) {
   const ro = useRef<ResizeObserver | null>(null)
   useEffect(() => () => ro.current?.disconnect(), [])
 
-  // Mac：登记这封信的正文框，后端拦下跳转后靠它找到被点的是哪个链接（见 linkDocs）
+  // WebKit（macOS / Linux）：登记这封信的正文框，后端拦下跳转后靠它找到被点的是哪个链接（见 linkDocs）
   useEffect(() => {
-    if (!IS_MAC) return
+    if (!IS_WEBKIT) return
     const get = () => frame.current?.contentDocument
     linkDocs.add(get)
     return () => { linkDocs.delete(get) }
@@ -525,8 +525,8 @@ function MailBody({ m }: { m: MsgFull }) {
     ro.current?.disconnect()
     ro.current = new ResizeObserver(fit)
     ro.current.observe(d.documentElement)
-    if (IS_MAC) {
-      // Mac 的内核（WebKit）不让我们在这个不允许脚本的正文框里收点击事件，下面那个监听根本不会被叫到。
+    if (IS_WEBKIT) {
+      // WebKit 内核（macOS / Linux）不让我们在这个不允许脚本的正文框里收点击事件，下面那个监听根本不会被叫到。
       // 改成让链接自己跳：去掉 target（带着它点了没反应），地址补全；正文框一发起跳转，后端（lib.rs 的 on_navigation）拦下来发 mail-link。
       // 后端只收得到网页地址的跳转（实测 mailto: 到不了，# 开头的会把整个程序载进正文框）：不是网页地址的一律包成 MAC_LINK 再带过去
       d.querySelectorAll('a[href], area[href]').forEach((a) => {

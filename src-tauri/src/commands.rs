@@ -273,12 +273,18 @@ pub struct Counts {
     followups: i64,
 }
 
+/// 收件箱未读数：侧栏计数和 Mac 的 Dock 角标共用一个口径
+pub(crate) fn inbox_unread(conn: &rusqlite::Connection) -> i64 {
+    let t = now();
+    conn.query_row(&format!("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id=m.folder_id WHERE f.role='inbox' AND m.seen=0 AND m.moving=0 AND (m.later_until IS NULL OR m.later_until <= {t})"), [], |r| r.get(0)).unwrap_or(0)
+}
+
 fn counts(ctx: &Ctx) -> Counts {
     let st = ctx.store.lock().unwrap();
     let q = |sql: &str| -> i64 { st.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let t = now();
     Counts {
-        inbox_unread: q(&format!("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id=m.folder_id WHERE f.role='inbox' AND m.seen=0 AND m.moving=0 AND (m.later_until IS NULL OR m.later_until <= {t})")),
+        inbox_unread: inbox_unread(&st.conn),
         important: q("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id=m.folder_id LEFT JOIN ai ON ai.msg_id=m.id WHERE m.moving=0 AND f.role NOT IN ('trash','junk','sent','drafts') AND (m.flagged=1 OR ((ai.priority='high' OR ai.category='询盘') AND m.seen=0))"),
         todos: q("SELECT COUNT(*) FROM todos WHERE done=0"),
         later: q(&format!("SELECT COUNT(*) FROM messages WHERE later_until > {t} AND moving=0")),
@@ -334,6 +340,9 @@ pub struct ListQuery {
     /// 按会话显示：一串会话只出一行（只对收件箱、文件夹、已发送生效，搜索时不合并）
     #[serde(default)]
     threads: Option<bool>,
+    /// 「未读」页签里正在看的那封：只要还属于当前视图，即使已读也先留在列表里（#20）
+    #[serde(default)]
+    keep_id: Option<i64>,
     offset: i64,
     limit: i64,
 }
@@ -565,7 +574,14 @@ fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
         args.push(a.into());
     }
     match q.filter.as_deref() {
-        Some("unread") => wh.push("m.seen = 0".into()),
+        Some("unread") => {
+            if let Some(kid) = q.keep_id {
+                wh.push("(m.seen = 0 OR m.id = ?)".into());
+                args.push(kid.into());
+            } else {
+                wh.push("m.seen = 0".into());
+            }
+        }
         // 「整理」：通知 + 订阅
         Some("bulk") => wh.push("ai.category IN ('通知', '订阅')".into()),
         // 「归档这个发件人的所有邮件」
@@ -590,6 +606,7 @@ fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
 /// 整理里的批量归档：当前列表（同样的视图、账号、页签）里的邮件 id，只取画出来时已有的、最多 5000 封
 #[tauri::command]
 pub async fn view_ids(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<Vec<i64>> {
+    let q = ListQuery { keep_id: None, ..q };
     let local_all = bulk_local_all(&ctx);
     let (base, mut args) = list_base(&q);
     args.push(q.max_id.unwrap_or(i64::MAX).into());
@@ -605,6 +622,7 @@ pub async fn view_ids(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<Vec<i64>> {
 /// 一键已读：把当前列表（同样的视图、账号、页签、搜索）里所有未读标为已读，返回标了哪些（撤销用）
 #[tauri::command]
 pub async fn mark_view_read(ctx: State<'_, Arc<Ctx>>, q: ListQuery, dry: Option<bool>) -> Res<Vec<i64>> {
+    let q = ListQuery { keep_id: None, ..q };
     let (base, args) = list_base(&q);
     let local_all = bulk_local_all(&ctx);
     let ids: Vec<i64> = {
@@ -764,7 +782,7 @@ pub async fn mark(ctx: State<'_, Arc<Ctx>>, ids: Vec<i64>, seen: Option<bool>, f
     mark_inner(&ctx, &ids, seen, flagged)
 }
 
-fn mark_inner(ctx: &Ctx, ids: &[i64], seen: Option<bool>, flagged: Option<bool>) -> Res<()> {
+pub(crate) fn mark_inner(ctx: &Ctx, ids: &[i64], seen: Option<bool>, flagged: Option<bool>) -> Res<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -897,6 +915,67 @@ pub async fn move_to(ctx: State<'_, Arc<Ctx>>, ids: Vec<i64>, target: String) ->
         changed(&ctx2);
     });
     Ok(token)
+}
+
+/// 不经过撤销窗口直接移动（MCP 写操作用，见 mcp_bridge.rs），做法和邮件规则的移动一样：
+/// 本地在一个事务里挪到目标文件夹、uid 写成 -id 占位，服务器那边由同步任务执行 Op::Move
+pub(crate) fn move_direct(ctx: &Ctx, ids: &[i64], dest_id: i64) -> Res<usize> {
+    use crate::i18n::t;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let dest_acc: i64 = {
+        let st = ctx.store.lock().unwrap();
+        st.conn.query_row("SELECT account_id FROM folders WHERE id=?", [dest_id], |r| r.get(0)).map_err(|_| t("目标文件夹不在了", "The target folder no longer exists").to_string())?
+    };
+    // worker_send 在没有 worker 时会悄悄丢掉：先确认账号在运行，否则会留下没人执行的占位行
+    if !ctx.workers.lock().unwrap().contains_key(&dest_acc) {
+        return Err(t("这个邮箱现在没连上", "This mailbox isn't connected right now").into());
+    }
+    let (todo, dest_path) = {
+        let st = ctx.store.lock().unwrap();
+        let rows = locate_in(&st, ids);
+        if rows.len() != ids.len() {
+            return Err(t("有邮件找不到或还在同步中", "Some messages weren't found or are still syncing").into());
+        }
+        let (acc, dest_path): (i64, String) = st
+            .conn
+            .query_row("SELECT account_id, path FROM folders WHERE id=?", [dest_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|_| t("目标文件夹不在了", "The target folder no longer exists").to_string())?;
+        if acc != dest_acc || rows.iter().any(|r| r.1 != dest_acc) {
+            return Err(t("只能移到同一个邮箱里的文件夹", "Mail can only be moved to a folder in the same mailbox").into());
+        }
+        let todo: Vec<(i64, i64, String, u32)> = rows.into_iter().filter(|r| r.2 != dest_path).collect();
+        if todo.is_empty() {
+            return Ok(0);
+        }
+        let tx = st.conn.unchecked_transaction().map_err(e)?;
+        for (id, _, _, _) in &todo {
+            // 撤销窗口里的（moving=1）不动：没改到就整个事务作废（tx 丢弃时回滚）
+            let n = st
+                .conn
+                .execute("UPDATE messages SET orig_folder=folder_id, orig_uid=uid, folder_id=?, uid=?, moving=0 WHERE id=? AND uid>0 AND moving=0", params![dest_id, -id, id])
+                .map_err(e)?;
+            if n != 1 {
+                return Err(t("有邮件正在移动中，稍后再试", "Some messages are already being moved. Try again in a moment.").into());
+            }
+        }
+        st.refresh_counts(dest_acc).map_err(e)?;
+        tx.commit().map_err(e)?;
+        (todo, dest_path)
+    };
+    let n = todo.len();
+    let mut by: std::collections::BTreeMap<String, (Vec<u32>, Vec<i64>)> = Default::default();
+    for (id, _, path, uid) in todo {
+        let g = by.entry(path).or_default();
+        g.0.push(uid);
+        g.1.push(id);
+    }
+    for (from, (uids, ids)) in by {
+        worker_send(ctx, dest_acc, Op::Move { from, uids, to: dest_path.clone(), ids });
+    }
+    changed(ctx);
+    Ok(n)
 }
 
 /// 撤销窗口：和前端提示条显示的时间一致（设成「不等待」时也给 5 秒撤销移动）
@@ -1100,7 +1179,7 @@ pub struct AccountIn {
 }
 
 /// `graph`：Outlook 一键登录时给 (http, 长期授权)，发信检查改成确认拿得到 Graph 发信令牌（拿到的令牌返回，留给第一次发信）
-async fn test_inner(a: &AccountIn, auth: Auth, graph: Option<(&reqwest::Client, &str)>) -> Res<Option<(String, std::time::Instant)>> {
+async fn test_inner(a: &AccountIn, auth: Auth, graph: Option<(&reqwest::Client, &str)>) -> Res<Option<(String, i64)>> {
     let user = a.username.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| a.email.clone());
     let mut r = mailbox::connect(&a.imap_host, a.imap_port, &user, &auth).await;
     if matches!(auth, Auth::Bearer(_)) && matches!(&r, Err(x) if x.auth) {
@@ -2220,18 +2299,40 @@ pub async fn ui_lang() -> Res<String> {
 pub async fn save_settings(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, s: Settings) -> Res<Settings> {
     let old = settings::load(&ctx);
     settings::save(&ctx, &s).map_err(e)?;
-    if old.language != s.language {
+    let saved = settings::load(&ctx);
+    if saved.mcp_read && saved.mcp_write {
+        crate::mcp_bridge::ensure(ctx.inner().clone());
+    } else {
+        crate::mcp_bridge::stop();
+    }
+    if old.proxy_mode != saved.proxy_mode || old.proxy_addr != saved.proxy_addr {
+        let offline_ids: Vec<i64> = ctx
+            .status
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, st)| st.state == "offline")
+            .map(|(id, _)| *id)
+            .collect();
+        let workers = ctx.workers.lock().unwrap();
+        for id in offline_ids {
+            if let Some(w) = workers.get(&id) {
+                w.retry();
+            }
+        }
+    }
+    if old.language != saved.language {
         if let Some(items) = tauri::Manager::try_state::<crate::TrayItems>(&app) {
             items.set_texts();
         }
     }
-    if old.autostart != s.autostart {
+    if old.autostart != saved.autostart {
         use tauri_plugin_autostart::ManagerExt;
         let al = app.autolaunch();
-        let r = if s.autostart { al.enable() } else { al.disable() };
+        let r = if saved.autostart { al.enable() } else { al.disable() };
         r.map_err(|x| format!("{}{x}", crate::i18n::t("开机启动设置失败：", "Couldn't change start-at-login: ")))?;
     }
-    Ok(settings::load(&ctx))
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -2279,7 +2380,17 @@ pub async fn ai_models(ctx: State<'_, Arc<Ctx>>) -> Res<Vec<String>> {
     if s.ai_base.trim().is_empty() {
         return Ok(vec![]);
     }
-    let Ok(r) = ctx.http.get(format!("{}/models", s.ai_base.trim_end_matches('/'))).bearer_auth(key).timeout(Duration::from_secs(15)).send().await else { return Ok(vec![]) };
+    let url = format!("{}/models", s.ai_base.trim_end_matches('/'));
+    let r = match ctx.http.get(&url).bearer_auth(&key).timeout(Duration::from_secs(15)).send().await {
+        Ok(r) => r,
+        Err(err) if crate::net::http_fallback_direct(&url, &err) => {
+            let Ok(r) = crate::net::http_direct().get(&url).bearer_auth(&key).timeout(Duration::from_secs(15)).send().await else {
+                return Ok(vec![]);
+            };
+            r
+        }
+        Err(_) => return Ok(vec![]),
+    };
     let v: serde_json::Value = r.json().await.unwrap_or_default();
     let mut ids: Vec<String> = v["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
     ids.sort();

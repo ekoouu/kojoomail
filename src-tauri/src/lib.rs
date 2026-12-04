@@ -14,6 +14,7 @@ mod i18n;
 mod invoice;
 mod mailbox;
 mod mcp;
+mod mcp_bridge;
 mod mime;
 mod net;
 mod oauth;
@@ -31,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Listener, Manager, WindowEvent};
 use tokio::sync::mpsc;
 
 pub struct Ctx {
@@ -71,11 +72,14 @@ const WV_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProte
 
 /// 开机静默启动（--hidden）：前端启动完成时不弹窗口
 pub static HIDDEN_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRAY_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 本地标记（已读、重点）每改一次加一：同步线程拿服务器标记前后对一下，变了就不把旧标记写回本地
 pub static FLAG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 缩到托盘时让 WebView2 把内存降到最低（释放缓存、压缩页面），显示时恢复
 pub fn set_low_memory(w: &tauri::WebviewWindow, low: bool) {
+    #[cfg(not(windows))]
+    let _ = (w, low);
     #[cfg(windows)]
     let _ = w.with_webview(move |wv| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -86,6 +90,43 @@ pub fn set_low_memory(w: &tauri::WebviewWindow, low: bool) {
             let _ = c19.SetMemoryUsageTargetLevel(level);
         }
     });
+}
+
+/// 界面的缩放和窗口所在那块屏的对一下，对不上就改过来（Windows，几块屏缩放不一样时）。
+/// 窗口藏着 / 最小化期间屏幕有变动（熄屏、接上或断开一块屏、远程连进来）时，界面那层可能还留着另一块屏的缩放，
+/// 打开后内容偏大或偏小、过一会儿才跳回来。打开窗口、窗口拿到焦点时各对一次；真改了会记一行日志
+pub fn sync_scale(w: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        let Ok(h) = w.hwnd() else { return };
+        let h = h.0 as isize;
+        let _ = w.with_webview(move |wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::*;
+            use windows::core::Interface;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+            use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+            use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+            let h = HWND(h as *mut core::ffi::c_void);
+            // 最小化着的窗口在屏幕外面，「所在的屏」不作数
+            if IsIconic(h).as_bool() {
+                return;
+            }
+            let (mut x, mut y) = (0u32, 0u32);
+            if GetDpiForMonitor(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() || x == 0 {
+                return;
+            }
+            let want = x as f64 / 96.0;
+            let Ok(c3) = wv.controller().cast::<ICoreWebView2Controller3>() else { return };
+            let mut cur = 0f64;
+            if c3.RasterizationScale(&mut cur).is_ok() && (cur - want).abs() > 0.01 {
+                let _ = c3.SetRasterizationScale(want);
+                applog::info(&format!("界面缩放和屏幕对不上，已改正：{cur} → {want}"));
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = w;
 }
 
 /// 托盘菜单项：改界面语言时重设文字
@@ -131,16 +172,52 @@ pub fn show_main(app: &tauri::AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        sync_scale(&w);
     }
 }
 
+static BADGE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BADGE_LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+/// Mac 的 Dock 图标显示收件箱未读数（0 时清掉）。由 mail-changed 事件触发，不轮询；Windows 不支持角标，直接返回
+pub fn refresh_badge(ctx: &Arc<Ctx>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    // 已经排了一次就不再排
+    if BADGE_BUSY.swap(true, Relaxed) {
+        return;
+    }
+    let c = ctx.clone();
+    tauri::async_runtime::spawn(async move {
+        // 400 毫秒是一次性的合并等待（一次同步会连发很多次 mail-changed），不是轮询
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // 必须先清标记再数：数的过程中又来的变化才会再排一轮
+        BADGE_BUSY.store(false, Relaxed);
+        // 数据库锁只能在这个新开的任务里拿，不能在监听回调里直接拿：发 mail-changed 的线程有的还拿着锁，直接拿会卡死
+        let n = {
+            let st = c.store.lock().unwrap();
+            commands::inbox_unread(&st.conn)
+        };
+        if BADGE_LAST.load(Relaxed) == n {
+            return;
+        }
+        if let Some(w) = c.app.get_webview_window("main") {
+            if w.set_badge_count(if n > 0 { Some(n) } else { None }).is_ok() {
+                BADGE_LAST.store(n, Relaxed);
+            }
+        }
+    });
+}
+
 /// 数据目录：测试时用 KOJOOMAIL_DATA 指定独立目录，不碰正式数据
-fn data_dir() -> std::path::PathBuf {
+pub(crate) fn data_dir() -> std::path::PathBuf {
     std::env::var_os("KOJOOMAIL_DATA").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("KojooMail"))
 }
 
 pub fn run() {
-    // 只读 MCP：不开窗口、不连邮箱、不写日志、不做单实例检查（必须在 applog::init 和建 Builder 之前）
+    // MCP：不开窗口、不连邮箱、不写日志、不做单实例检查（必须在 applog::init 和建 Builder 之前）
     if std::env::args().any(|a| a == "--mcp") {
         i18n::apply("auto");
         std::process::exit(mcp::run(&data_dir()));
@@ -176,7 +253,7 @@ pub fn run() {
             st.conn.execute("UPDATE messages SET folder_id=orig_folder, uid=orig_uid, orig_folder=NULL, orig_uid=NULL WHERE uid<0 AND orig_folder IS NOT NULL", [])?;
             let (ai_tx, ai_rx) = mpsc::unbounded_channel();
             let (nm_tx, mut nm_rx) = mpsc::unbounded_channel::<Vec<i64>>();
-            let http = reqwest::Client::builder().pool_idle_timeout(std::time::Duration::from_secs(30)).pool_max_idle_per_host(1).build()?;
+            let http = net::http_client()?;
             let ctx = Arc::new(Ctx {
                 app: app.handle().clone(),
                 store: Mutex::new(st),
@@ -195,6 +272,14 @@ pub fn run() {
             settings::keep_legacy_ai(&ctx);
             // 先把设置读进来（代理模式要在收信线程开始连接前生效）
             settings::load(&ctx);
+            {
+                let s = settings::load(&ctx);
+                if s.mcp_read && s.mcp_write {
+                    mcp_bridge::ensure(ctx.clone());
+                } else {
+                    mcp_bridge::stop();
+                }
+            }
             ai::spawn(ctx.clone(), ai_rx);
             update::spawn(app.handle().clone());
 
@@ -266,10 +351,14 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 wb = wb.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
-                // 邮件正文里的链接：WebKit 不让页面在不允许脚本的正文框里收点击事件，点了以后是正文框自己发起跳转。
-                // 在跳转发出去之前拦下来，把地址交给前端（Reader.tsx 的 mail-link），由它按老规矩处理（防钓鱼提醒、用浏览器打开、写信）。
-                // 为了让跳转能走到这里，Mac 的页面安全策略放开了正文框加载网页地址（tauri.macos.conf.json 的 frame-src，
-                // 不放开的话跳转在到这里之前就被挡掉，实测过）；所以这里是 Mac 上唯一拦着「网页载进程序窗口」的地方，别删、别放宽。
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                // 邮件正文里的链接：WebKit（macOS WKWebView / Linux WebKitGTK）不让页面在不允许脚本的正文框里收点击事件，
+                // 点了以后是正文框自己发起跳转。在跳转发出去之前拦下来，把地址交给前端（Reader.tsx 的 mail-link），
+                // 由它按老规矩处理（防钓鱼提醒、用浏览器打开、写信）。
+                // 对应的 tauri.macos.conf.json / tauri.linux.conf.json 放开了正文框的 frame-src，
+                // 所以这里是唯一拦着「网页载进程序窗口」的地方，别删、别放宽。
                 // 程序自己的页面是 tauri:// 和 about:srcdoc，照常放行；网页地址一律不放（调试版放行本机的开发服务器）
                 let h = app.handle().clone();
                 wb = wb.on_navigation(move |url| {
@@ -315,9 +404,19 @@ pub fn run() {
                     .initialization_script("window.__KJM_GLASS__ = true");
             }
             let main = wb.build()?;
+            #[cfg(windows)]
+            if let Ok(h) = main.hwnd() {
+                os::keep_size_when_minimized(h.0 as isize);
+            }
             if hidden_start {
                 set_low_memory(&main, true);
             }
+            // Mac 的 Dock 未读数：邮件有变化时重算（启动时先算一次）
+            {
+                let c = ctx.clone();
+                app.listen_any("mail-changed", move |_| refresh_badge(&c));
+            }
+            refresh_badge(&ctx);
 
             // 托盘（文字按界面语言；改语言时 tray_texts 重设）
             settings::load(&ctx);
@@ -331,7 +430,7 @@ pub fn run() {
             items.set_texts();
             app.manage(items);
             let c3 = ctx.clone();
-            TrayIconBuilder::with_id("main")
+            let tray_res = TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().cloned().expect("icon"))
                 .tooltip("Kojoo Mail")
                 .menu(&menu)
@@ -355,7 +454,16 @@ pub fn run() {
                         show_main(tray.app_handle());
                     }
                 })
-                .build(app)?;
+                .build(app);
+            match tray_res {
+                Ok(_) => TRAY_OK.store(true, std::sync::atomic::Ordering::Relaxed),
+                Err(err) => {
+                    #[cfg(target_os = "linux")]
+                    applog::warn(&format!("系统托盘不可用，已降级为普通窗口模式：{err}"));
+                    #[cfg(not(target_os = "linux"))]
+                    return Err(err.into());
+                }
+            }
 
             // 兜底：前端 4 秒内没把窗口显示出来就主动显示（开机静默启动除外）
             if !hidden_start {
@@ -373,9 +481,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Focused(true) = event {
+                if let Some(w) = window.app_handle().get_webview_window("main") {
+                    sync_scale(&w);
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let ctx = window.state::<Arc<Ctx>>();
-                if settings::load(&ctx).close_to_tray {
+                if TRAY_OK.load(std::sync::atomic::Ordering::Relaxed) && settings::load(&ctx).close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
                     if let Some(w) = window.app_handle().get_webview_window("main") {

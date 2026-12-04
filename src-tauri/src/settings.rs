@@ -19,6 +19,8 @@ pub struct Settings {
     pub notify: String,
     /// 通知里显示主题和 AI 摘要；关掉只显示发件人
     pub notify_preview: bool,
+    /// 新邮件通知带系统提示音（只在 Mac 上生效；默认开）
+    pub notify_sound: bool,
     /// ask | always
     pub remote_images: String,
     pub undo_send_secs: u32,
@@ -46,6 +48,8 @@ pub struct Settings {
     pub proxy_addr: String,
     /// 允许外部 AI Agent 通过 MCP 只读本机邮件（默认关）
     pub mcp_read: bool,
+    /// 允许外部 AI Agent 通过 MCP 存草稿、标已读、移动邮件（默认关；要 mcp_read 也开着才生效）
+    pub mcp_write: bool,
 }
 
 impl Default for Settings {
@@ -60,6 +64,7 @@ impl Default for Settings {
             default_account: None,
             notify: "important".into(),
             notify_preview: true,
+            notify_sound: true,
             remote_images: "ask".into(),
             undo_send_secs: 5,
             // 默认不接任何服务：用户在设置里选服务商、填密钥后才启用
@@ -78,6 +83,7 @@ impl Default for Settings {
             proxy_mode: "system".into(),
             proxy_addr: String::new(),
             mcp_read: false,
+            mcp_write: false,
         }
     }
 }
@@ -86,10 +92,13 @@ pub fn load(ctx: &Ctx) -> Settings {
     if let Some(s) = ctx.settings_cache.lock().unwrap().clone() {
         return s;
     }
-    let s: Settings = {
+    let mut s: Settings = {
         let st = ctx.store.lock().unwrap();
         st.setting("app").and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
     };
+    if !s.mcp_read {
+        s.mcp_write = false;
+    }
     crate::i18n::apply(&s.language);
     crate::net::configure(&s.proxy_mode, &s.proxy_addr);
     *ctx.settings_cache.lock().unwrap() = Some(s.clone());
@@ -114,6 +123,9 @@ pub fn save(ctx: &Ctx, s: &Settings) -> anyhow::Result<()> {
             Some(a) => s.proxy_addr = a,
             None => anyhow::bail!(crate::i18n::t("代理地址要写成 主机:端口，比如 127.0.0.1:7890（只支持 HTTP 代理）", "Enter the proxy as host:port, for example 127.0.0.1:7890 (HTTP proxies only)")),
         }
+    }
+    if !s.mcp_read {
+        s.mcp_write = false;
     }
     {
         let st = ctx.store.lock().unwrap();

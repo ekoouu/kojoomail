@@ -3,7 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Icon } from '../icons'
 import { useApp } from '../store'
 import { Kojoo } from '../ui'
-import { IS_MAC, keyText } from '../lib/platform'
+import { IS_MAC, IS_WIN, keyText } from '../lib/platform'
 import iconSmall from '../assets/app-icon-22@2x.png'
 import { L } from '../lib/i18n'
 
@@ -22,6 +22,7 @@ export default function TitleBar({ searchRef }: { searchRef?: React.RefObject<HT
 
   useEffect(() => { if (!search) setQ('') }, [search])
   useEffect(() => {
+    if (!IS_WIN) return
     win.isMaximized().then(setMaxed).catch(() => {})
     const un = win.onResized(() => win.isMaximized().then(setMaxed).catch(() => {}))
     return () => { un.then((f) => f()) }
@@ -68,7 +69,7 @@ export default function TitleBar({ searchRef }: { searchRef?: React.RefObject<HT
           ) : <span className="kbd">{keyText('Ctrl K')}</span>}
         </form>
       ) : <div style={{ flex: 1 }} data-tauri-drag-region />}
-      {!IS_MAC && (
+      {IS_WIN && (
         <div className="winbtns">
           <button aria-label={L('最小化', 'Minimize')} onClick={() => win.minimize()}><Icon name="minus" /></button>
           <button aria-label={maxed ? L('还原', 'Restore') : L('最大化', 'Maximize')} onClick={() => win.toggleMaximize()}><Icon name={maxed ? 'restore' : 'max'} /></button>

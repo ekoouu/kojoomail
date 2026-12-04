@@ -25,15 +25,30 @@ pub async fn send(http: &reqwest::Client, token: &str, raw: &[u8]) -> Result<()>
         return Err(anyhow!("{}", crate::i18n::t("Outlook 一次最多发约 2 MB 的附件，这封超了，请减少附件或改用下载链接", "Outlook can send only about 2 MB of attachments at a time. Remove some or share a download link.")));
     }
     let secs = crate::smtp::upload_secs(raw.len());
-    let r = http
-        .post("https://graph.microsoft.com/v1.0/me/sendMail")
-        .bearer_auth(token)
-        .header("Content-Type", "text/plain")
-        .body(body)
-        .timeout(Duration::from_secs(secs))
-        .send()
-        .await
-        .map_err(|e| anyhow!(tr!("连不上 Outlook 发信服务：{e}", "Can't reach Outlook's sending service: {e}")))?;
+    let url = "https://graph.microsoft.com/v1.0/me/sendMail";
+    let send = |c: &reqwest::Client| {
+        c.post(url)
+            .bearer_auth(token)
+            .header("Content-Type", "text/plain")
+            .body(body.clone())
+            .timeout(Duration::from_secs(secs))
+            .send()
+    };
+    let r = match send(http).await {
+        Ok(r) => r,
+        Err(e) if crate::net::http_fallback_direct(url, &e) => {
+            crate::applog::info("Outlook 发信经系统代理失败，改直连再试");
+            send(crate::net::http_direct())
+                .await
+                .map_err(|e2| anyhow!(tr!("连不上 Outlook 发信服务：{e2}", "Can't reach Outlook's sending service: {e2}")))?
+        }
+        Err(e) => {
+            if let Some(msg) = crate::net::custom_proxy_err(url, &e) {
+                return Err(anyhow!(msg));
+            }
+            return Err(anyhow!(tr!("连不上 Outlook 发信服务：{e}", "Can't reach Outlook's sending service: {e}")));
+        }
+    };
     let status = r.status();
     if status.is_success() {
         return Ok(());

@@ -125,6 +125,12 @@ export const threadsOn = (s: Pick<S, 'settings' | 'view' | 'search'>) => !!s.set
 export const rowKey = (m: MsgLite) => (m.thread ? `${m.accountId}:${m.thread.id}` : null)
 /** 当前邮件在列表里是第几行（按会话显示时，当前邮件可能是那一行会话里较早的一封） */
 export const curRow = (s: Pick<S, 'items' | 'selected' | 'threadKey'>) => s.items.findIndex((m) => m.id === s.selected || (!!s.threadKey && rowKey(m) === s.threadKey))
+/** 「未读」页签里正在看的那一行：交给后端按同一视图条件校验，还属于当前视图才留着，移走/删除则自动消失（#20） */
+const keepIdFor = (s: Pick<S, 'filter' | 'selected' | 'pinned' | 'items' | 'threadKey'>) => {
+  if (s.filter !== 'unread' || !s.selected || s.selected === s.pinned) return null
+  const at = curRow(s)
+  return at >= 0 ? s.items[at].id : s.selected
+}
 const unreadIn = (list: MsgLite[]) => list.filter((x) => !x.seen && x.role !== 'sent' && x.role !== 'drafts').length
 
 const queryFor = (s: Pick<S, 'view' | 'filter' | 'search' | 'settings'>, offset: number, limit: number) => {
@@ -289,16 +295,18 @@ export const useApp = create<S>((set, get) => ({
     if (!silent) set({ loading: true })
     const key = JSON.stringify(queryFor(s, 0, 0))
     try {
-      const r = await api.list(queryFor(s, 0, Math.max(PAGE, silent ? s.items.length : 0)))
+      const keepId = keepIdFor(s)
+      const r = await api.list({ ...queryFor(s, 0, Math.max(PAGE, silent ? s.items.length : 0)), ...(keepId != null ? { keepId } : {}) })
       if (request !== listRequestSeq || JSON.stringify(queryFor(get(), 0, 0)) !== key) return // 期间又发起了更新的列表请求，或切换了视图
-      set({ items: r.items, total: r.total })
+      const items = r.items
+      set({ items, total: r.total })
       get().loadCats()
       // 选中的邮件被移走了：自动选下一封
       const sel = get().selected
       // 按会话显示时，正在看的可能是那一行里较早的一封：那一串还在列表里就不关，顺便把串更新一下（来了新回复）
       const tk = get().threadKey
-      const rowStill = !!tk && r.items.some((m) => rowKey(m) === tk)
-      if (sel && sel !== get().pinned && !r.items.some((m) => m.id === sel) && !rowStill) set({ selected: null, open: null, ...NO_THREAD })
+      const rowStill = !!tk && items.some((m) => rowKey(m) === tk)
+      if (sel && sel !== get().pinned && !items.some((m) => m.id === sel) && !rowStill) set({ selected: null, open: null, ...NO_THREAD })
       else if (sel && tk) get().loadThread(false)
     } catch (e) {
       if (request === listRequestSeq) get().toast(errText(e), { kind: 'err' })
@@ -314,7 +322,8 @@ export const useApp = create<S>((set, get) => ({
     const key = JSON.stringify(queryFor(s, 0, 0))
     const request = listRequestSeq
     try {
-      const r = await api.list(queryFor(s, s.items.length, PAGE))
+      const keepId = keepIdFor(s)
+      const r = await api.list({ ...queryFor(s, s.items.length, PAGE), ...(keepId != null ? { keepId } : {}) })
       if (request !== listRequestSeq || JSON.stringify(queryFor(get(), 0, 0)) !== key) return
       const have = new Set(get().items.map((m) => m.id))
       set({ items: [...get().items, ...r.items.filter((m) => !have.has(m.id))], total: r.total })

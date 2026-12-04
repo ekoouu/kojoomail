@@ -447,10 +447,16 @@ pub fn notify_msg(ctx: &Ctx, id: i64, summary: Option<String>) {
     if let Some(s) = summary.filter(|s| !s.is_empty()) {
         body = format!("{body}\n{s}");
     }
-    if !settings::load(ctx).notify_preview {
+    let s = settings::load(ctx);
+    if !s.notify_preview {
         body = crate::i18n::t("有一封新邮件", "New email").into();
     }
-    let _ = ctx.app.notification().builder().title(format!("{who} · {label}")).body(body).show();
+    let mut n = ctx.app.notification().builder().title(format!("{who} · {label}")).body(body);
+    // Mac 上不带提示音名字通知就是无声的；这个名字是系统默认提示音。Windows 的通知本来就有声音，所以不传
+    if cfg!(target_os = "macos") && s.notify_sound {
+        n = n.sound("NSUserNotificationDefaultSoundName");
+    }
+    let _ = n.show();
 }
 
 /// 调 OpenAI 兼容接口，按顺序换模型，返回 (JSON, 用到的模型)
@@ -486,32 +492,107 @@ pub async fn chat_text(ctx: &Ctx, models: &[String], system: &str, user: &str, m
     Err(last)
 }
 
+/// 某个模型请求参数的特殊写法（issue #18：OpenAI 新模型拒收 max_tokens / temperature）
+/// mct = 用 max_completion_tokens 代替 max_tokens；no_temp = 不带 temperature
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Quirk {
+    mct: bool,
+    no_temp: bool,
+}
+
+/// 按 400 / 422 报错判断要换哪种写法（issue #18）；认不出的返回默认值，不重发
+fn quirk_from_error(status: u16, msg: &str) -> Quirk {
+    if status != 400 && status != 422 {
+        return Quirk::default();
+    }
+    let m = msg.to_lowercase();
+    let unsup = m.contains("unsupported")
+        || m.contains("not supported")
+        || m.contains("does not support")
+        || m.contains("unrecognized")
+        || m.contains("unknown")
+        || m.contains("invalid");
+    Quirk { mct: unsup && m.contains("max_tokens"), no_temp: unsup && m.contains("temperature") }
+}
+
+/// 按写法拼请求体；默认写法和原来完全一样（issue #18）
+fn chat_body(model: &str, system: &str, user: &str, max_tokens: u32, q: Quirk) -> Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    });
+    if q.mct {
+        body["max_completion_tokens"] = max_tokens.into();
+    } else {
+        body["max_tokens"] = max_tokens.into();
+    }
+    if !q.no_temp {
+        body["temperature"] = 0.2.into();
+    }
+    body
+}
+
+/// 内存里记住「服务地址|模型」要用的写法，之后直接用对的；重启后重新试（issue #18）
+fn quirks() -> &'static std::sync::Mutex<std::collections::HashMap<String, Quirk>> {
+    static Q: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Quirk>>> = std::sync::OnceLock::new();
+    Q.get_or_init(Default::default)
+}
+
 pub async fn chat(ctx: &Ctx, model: &str, system: &str, user: &str, max_tokens: u32, _json: bool) -> Result<String> {
     let s = settings::load(ctx);
     let key = secret::get(secret::AI_KEY).ok_or_else(|| anyhow!("{}", crate::i18n::t("还没填 AI 密钥", "No AI key set yet")))?;
     let url = format!("{}/chat/completions", s.ai_base.trim_end_matches('/'));
     let t0 = std::time::Instant::now();
-    let resp = ctx
-        .http
-        .post(&url)
-        .bearer_auth(key)
-        .timeout(Duration::from_secs(60))
-        .json(&serde_json::json!({
-            "model": model, "temperature": 0.2, "max_tokens": max_tokens,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        }))
-        .send()
-        .await
-        .map_err(|e| { let why = if e.is_timeout() { crate::i18n::t("超时", "timed out").to_string() } else { e.to_string() }; anyhow!(tr!("{model} 连不上：{why}", "Can't reach {model}: {why}")) })?;
-    let status = resp.status();
-    let v: Value = resp.json().await.map_err(|e| anyhow!(tr!("{model} 返回格式不对：{e}", "{model} returned an unexpected format: {e}")))?;
-    if !status.is_success() {
-        let msg = v.pointer("/error/message").and_then(|x| x.as_str()).unwrap_or(crate::i18n::t("请求失败", "request failed"));
-        return Err(anyhow!("{model}：{} {}", status.as_u16(), msg));
+    let qkey = format!("{}|{model}", s.ai_base.trim_end_matches('/'));
+    let mut q = quirks().lock().unwrap().get(&qkey).copied().unwrap_or_default();
+    let mut budget = max_tokens;
+    let mut bumped = false;
+    loop {
+        let payload = chat_body(model, system, user, budget, q);
+        let send = |c: &reqwest::Client| c.post(&url).bearer_auth(&key).timeout(Duration::from_secs(60)).json(&payload).send();
+        let resp = match send(&ctx.http).await {
+            Ok(r) => r,
+            Err(e) if crate::net::http_fallback_direct(&url, &e) => {
+                crate::applog::info(&format!("AI 经系统代理连 {model} 失败，改直连再试"));
+                send(crate::net::http_direct()).await.map_err(|e2| {
+                    let why = if e2.is_timeout() { crate::i18n::t("超时", "timed out").to_string() } else { e2.to_string() };
+                    anyhow!(tr!("{model} 连不上：{why}", "Can't reach {model}: {why}"))
+                })?
+            }
+            Err(e) => {
+                if let Some(msg) = crate::net::custom_proxy_err(&url, &e) {
+                    return Err(anyhow!(msg));
+                }
+                let why = if e.is_timeout() { crate::i18n::t("超时", "timed out").to_string() } else { e.to_string() };
+                return Err(anyhow!(tr!("{model} 连不上：{why}", "Can't reach {model}: {why}")));
+            }
+        };
+        let status = resp.status();
+        let v: Value = resp.json().await.map_err(|e| anyhow!(tr!("{model} 返回格式不对：{e}", "{model} returned an unexpected format: {e}")))?;
+        if !status.is_success() {
+            let msg = v.pointer("/error/message").and_then(|x| x.as_str()).unwrap_or(crate::i18n::t("请求失败", "request failed"));
+            let n = quirk_from_error(status.as_u16(), msg);
+            let next = Quirk { mct: q.mct || n.mct, no_temp: q.no_temp || n.no_temp };
+            // 每种写法只会打开一次，最多重发两次
+            if next != q {
+                q = next;
+                continue;
+            }
+            return Err(anyhow!("{model}：{} {}", status.as_u16(), msg));
+        }
+        if q != Quirk::default() {
+            quirks().lock().unwrap().insert(qkey.clone(), q);
+        }
+        let content = v.pointer("/choices/0/message/content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        // 推理模型走 max_completion_tokens 时，300~400 预算可能被内部思考 token 吃光导致正文为空：放宽一次预算重试
+        if q.mct && !bumped && content.trim().is_empty() && budget < 2000 {
+            bumped = true;
+            budget = 2000;
+            continue;
+        }
+        crate::applog::info(&format!("AI {model} {:.1}s {} 字", t0.elapsed().as_secs_f32(), content.chars().count()));
+        return Ok(content);
     }
-    let content = v.pointer("/choices/0/message/content").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    crate::applog::info(&format!("AI {model} {:.1}s {} 字", t0.elapsed().as_secs_f32(), content.chars().count()));
-    Ok(content)
 }
 
 /// 宽松解析模型返回的 JSON：去代码块、取第一个 { 到最后一个 }、截断时补 }
@@ -573,6 +654,35 @@ fn escape_ctrl_in_strings(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quirk_detect() {
+        assert_eq!(
+            quirk_from_error(400, "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."),
+            Quirk { mct: true, no_temp: false }
+        );
+        assert_eq!(
+            quirk_from_error(400, "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported."),
+            Quirk { mct: false, no_temp: true }
+        );
+        assert_eq!(quirk_from_error(400, "Invalid API key"), Quirk::default());
+        assert_eq!(quirk_from_error(401, "max_tokens is not supported"), Quirk::default());
+        assert_eq!(quirk_from_error(400, "max_tokens is too large"), Quirk::default());
+    }
+    #[test]
+    fn body_shape() {
+        let b = chat_body("m", "s", "u", 300, Quirk::default());
+        assert_eq!(b["max_tokens"], 300);
+        assert_eq!(b["temperature"], 0.2);
+        assert!(b.get("max_completion_tokens").is_none());
+        assert_eq!(b["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(b["model"], "m");
+        let b = chat_body("m", "s", "u", 300, Quirk { mct: true, no_temp: true });
+        assert_eq!(b["max_completion_tokens"], 300);
+        assert!(b.get("max_tokens").is_none());
+        assert!(b.get("temperature").is_none());
+        assert_eq!(b["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(b["model"], "m");
+    }
     #[test]
     fn loose_json() {
         assert!(parse_json_loose("```json\n{\"a\":1}\n```").is_some());

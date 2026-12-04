@@ -134,7 +134,7 @@ function General() {
       <section>
         <h2 className="gh">{L('网络', 'Network')}</h2>
         <div className="group sq">
-          <div className="gr"><div><div className="lbl">{L('代理', 'Proxy')}</div><div className="sub">{L('收信和发信走哪条路；国内用 Gmail 需要代理。已连上的账号下次重新连接时生效', 'How mail connections are made; Gmail in mainland China needs a proxy. Accounts already connected pick this up the next time they reconnect')}</div></div>
+          <div className="gr"><div><div className="lbl">{L('代理', 'Proxy')}</div><div className="sub">{L('收发邮件和 AI 连接走哪条路；国内用 Gmail 或 OpenAI 需要代理。已连上的账号下次重新连接时生效', 'How mail and AI connections are made; Gmail or OpenAI in mainland China needs a proxy. Accounts already connected pick this up the next time they reconnect')}</div></div>
             <Seg small value={pm} options={[['system', L('跟随系统', 'System')], ['off', L('不用代理', 'None')], ['custom', L('自定义', 'Custom')]]} onChange={(v) => {
               if (v === 'custom') {
                 setPm('custom')
@@ -489,12 +489,21 @@ function Ai() {
         <h2 className="gh">{L('外部 AI Agent（MCP）', 'External AI agents (MCP)')}</h2>
         <div className="group sq">
           <div className="gr" style={{ minHeight: 52 }}>
-            <div className="grow"><div className="lbl">{L('允许 AI Agent 通过 MCP 读取邮件', 'Let AI agents read mail through MCP')}</div><div className="sub">{L('打开后，你在自己电脑上配置的 AI Agent（Claude Desktop、Cursor 等）可以搜索和读取这台电脑上已同步的邮件、AI 批注和待办。只能读，不能发信、删除或移动；上面关了「允许发给 AI」的邮箱读不到。邮件内容会交给你的 Agent 所用的模型服务', 'When on, AI agents you set up on this computer (Claude Desktop, Cursor, etc.) can search and read synced mail, AI notes and to-dos here. Read only: they can’t send, delete or move mail, and mailboxes with “Allow AI” turned off above stay hidden. Mail content is passed to the model service your agent uses')}</div></div>
+            <div className="grow"><div className="lbl">{L('允许 AI Agent 通过 MCP 读取邮件', 'Let AI agents read mail through MCP')}</div><div className="sub">{L('打开后，你在自己电脑上配置的 AI Agent（Claude Desktop、Cursor 等）可以搜索和读取这台电脑上已同步的邮件、AI 批注和待办。默认只能读；上面关了「允许发给 AI」的邮箱读不到。邮件内容会交给你的 Agent 所用的模型服务', 'When on, AI agents you set up on this computer (Claude Desktop, Cursor, etc.) can search and read synced mail, AI notes and to-dos here. Read only by default; mailboxes with “Allow AI” turned off above stay hidden. Mail content is passed to the model service your agent uses')}</div></div>
             <Switch label={L('允许 AI Agent 通过 MCP 读取邮件', 'Let AI agents read mail through MCP')} on={!!st.mcpRead} onChange={async (v) => {
               if (v && !await ask(L('打开后：\n\n· 你配置的 AI Agent 能读到允许发给 AI 的邮箱里、已同步到这台电脑的邮件、AI 批注和待办\n· 邮件内容会发给这个 Agent 自己用的模型服务\n· 随时可以在这里关掉，关掉后立刻生效\n\n确定打开吗？', 'Once on:\n\n· AI agents you set up can read the synced mail, AI notes and to-dos of mailboxes that allow AI\n· Mail content is sent to the model service the agent itself uses\n· You can turn this off here at any time; it takes effect immediately\n\nTurn it on?'))) return
-              s.saveSettings({ mcpRead: v })
+              s.saveSettings(v ? { mcpRead: true } : { mcpRead: false, mcpWrite: false })
             }} />
           </div>
+          {st.mcpRead && (
+            <div className="gr" style={{ minHeight: 52 }}>
+              <div className="grow"><div className="lbl">{L('允许 AI Agent 写草稿和整理邮件', 'Let AI agents write drafts and organize mail')}</div><div className="sub">{L('打开后，Agent 还可以把写好的信存进草稿（不会发出，要你在写信窗口看过后自己点发送）、标已读 / 未读、把邮件移到别的文件夹。不能发信、不能删除、不能移到「已删除」和「垃圾邮件」，草稿不能带附件和密送。要 Kojoo Mail 开着才办得了；打开或关掉后重启一下 Agent', 'When on, agents can also save emails as drafts (never sent: you review and send them yourself in the compose window), mark mail read or unread, and move mail to other folders. They can’t send, delete, or move mail to Trash or Junk, and drafts can’t carry attachments or Bcc. Kojoo Mail has to be running; restart your agent after changing this')}</div></div>
+              <Switch label={L('允许 AI Agent 写草稿和整理邮件', 'Let AI agents write drafts and organize mail')} on={!!st.mcpWrite} onChange={async (v) => {
+                if (v && !await ask(L('打开后，你配置的 AI Agent 可以：\n\n· 把信存进草稿（不会自己发出去）\n· 标已读 / 未读\n· 把邮件移到别的文件夹（不能删除）\n\n邮件里如果有人写了骗 AI 的话，Agent 可能会照着去移动邮件或写草稿，所以草稿发出前请看一眼收件人。随时可以在这里关掉。\n\n确定打开吗？', 'Once on, AI agents you set up can:\n\n· save emails as drafts (never send them)\n· mark mail read or unread\n· move mail to other folders (never delete)\n\nAn email written to trick an AI could make the agent move mail or write a draft, so check the recipients before you send a draft. You can turn this off here at any time.\n\nTurn it on?'))) return
+                s.saveSettings({ mcpWrite: v })
+              }} />
+            </div>
+          )}
           {st.mcpRead && <McpConfig />}
         </div>
       </section>
@@ -549,6 +558,11 @@ function NotifyPrivacy() {
           {st.notify !== 'none' && (
             <div className="gr" style={{ minHeight: 56 }}><div><div className="lbl">{L('通知里显示主题和摘要', 'Show subject and summary')}</div><div className="sub">{L('关掉后只显示发件人，锁屏或共享屏幕时别人看不到邮件内容', 'When off, only the sender is shown, so nothing leaks on a lock screen or shared screen')}</div></div>
               <Switch label={L('通知里显示主题和摘要', 'Show subject and summary')} on={st.notifyPreview} onChange={(v) => s.saveSettings({ notifyPreview: v })} />
+            </div>
+          )}
+          {IS_MAC && st.notify !== 'none' && (
+            <div className="gr" style={{ minHeight: 56 }}><div><div className="lbl">{L('新邮件提示音', 'New mail sound')}</div><div className="sub">{L('来新邮件通知时响一声系统提示音', 'Play the system alert sound with new mail notifications')}</div></div>
+              <Switch label={L('新邮件提示音', 'New mail sound')} on={st.notifySound} onChange={(v) => s.saveSettings({ notifySound: v })} />
             </div>
           )}
         </div>

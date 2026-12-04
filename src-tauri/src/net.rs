@@ -39,6 +39,12 @@ pub fn configure(mode: &str, addr: &str) {
         _ => Mode::System,
     };
     *MODE.write().unwrap() = m;
+    clear_proxy_cache();
+}
+
+fn is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_lowercase();
+    h == "localhost" || h == "::1" || h.starts_with("127.")
 }
 
 /// 这次连接走哪个代理：返回（代理地址, 是否严格——连不上就报错、不退回直连）
@@ -46,10 +52,78 @@ fn pick(mode: &Mode, sys: impl FnOnce() -> Option<(String, Vec<String>)>, host: 
     match mode {
         Mode::Off => None,
         Mode::Custom(a) => {
-            let local: Vec<String> = ["<local>", "localhost", "127.*"].iter().map(|s| s.to_string()).collect();
-            (!bypassed(host, &local)).then(|| (a.clone(), true))
+            let local: Vec<String> = ["<local>", "localhost", "127.*", "::1"].iter().map(|s| s.to_string()).collect();
+            (!bypassed(host, &local) && !is_loopback(host)).then(|| (a.clone(), true))
         }
-        Mode::System => sys().filter(|(_, b)| !bypassed(host, b)).map(|(p, _)| (p, false)),
+        Mode::System => {
+            if is_loopback(host) {
+                return None;
+            }
+            sys().filter(|(_, b)| !bypassed(host, b)).map(|(p, _)| (p, false))
+        }
+    }
+}
+
+/// 当前设置下访问 host 应该走哪个代理（HTTP 客户端与邮件连接共用同一套策略）
+pub fn proxy_for(host: &str) -> Option<(String, bool)> {
+    let mode = MODE.read().unwrap().clone();
+    pick(&mode, system_proxy, host)
+}
+
+/// 供 AI / OAuth / Graph 共用的 HTTP 客户端：每次请求实时按当前代理设置和系统代理决定走哪条路，
+/// 不使用 reqwest 默认在启动时拍一次快照的静态系统代理（issue #16：开关代理软件后 AI 连不上）
+pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(1)
+        .proxy(reqwest::Proxy::custom(|url| {
+            let host = url.host_str()?;
+            let (addr, _) = proxy_for(host)?;
+            Some(format!("http://{addr}"))
+        }))
+        .build()
+}
+
+/// 不走代理的直连 HTTP 客户端：跟随系统代理但代理软件没开（端口连不上）时退回直连用
+pub fn http_direct() -> &'static reqwest::Client {
+    static DIRECT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    DIRECT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(1)
+            .build()
+            .expect("direct http client")
+    })
+}
+
+/// HTTP 请求连接失败时：如果当前是「跟随系统」且走了系统代理，清缓存并允许退回直连重试一次
+pub fn http_fallback_direct(url: &str, err: &reqwest::Error) -> bool {
+    if !err.is_connect() {
+        return false;
+    }
+    let Some(host) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)) else {
+        return false;
+    };
+    if matches!(proxy_for(&host), Some((_, false))) {
+        clear_proxy_cache();
+        return true;
+    }
+    false
+}
+
+/// 自定义代理模式下 HTTP 连接失败时给出明确提示（与 dial_by 保持一致）
+pub fn custom_proxy_err(url: &str, err: &reqwest::Error) -> Option<String> {
+    if !err.is_connect() {
+        return None;
+    }
+    let host = url::Url::parse(url).ok()?.host_str()?.to_string();
+    match proxy_for(&host) {
+        Some((proxy, true)) => Some(tr!(
+            "连不上自定义代理 {proxy}，请确认代理软件开着、地址没填错（设置 → 通用 → 代理）",
+            "Can't reach the custom proxy {proxy}. Check that your proxy app is running and the address is right (Settings → General → Proxy)"
+        )),
+        _ => None,
     }
 }
 
@@ -67,24 +141,48 @@ fn system_proxy() -> Option<(String, Vec<String>)> {
 
 /// macOS「系统设置 → 网络 → 代理」（ClashX 等设成系统代理时在这里），用 scutil --proxy 读
 #[cfg(target_os = "macos")]
+static MAC_PROXY_CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<(String, Vec<String>)>)>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
 fn system_proxy() -> Option<(String, Vec<String>)> {
-    use std::sync::Mutex;
-    use std::time::Instant;
-    type Cached = Option<(Instant, Option<(String, Vec<String>)>)>;
-    static CACHE: Mutex<Cached> = Mutex::new(None);
-    if let Some((at, v)) = CACHE.lock().unwrap().as_ref() {
+    if let Some((at, v)) = MAC_PROXY_CACHE.lock().unwrap().as_ref() {
         if at.elapsed() < Duration::from_secs(30) {
             return v.clone();
         }
     }
     let v = std::process::Command::new("scutil").arg("--proxy").output().ok().and_then(|o| parse_scutil(&String::from_utf8_lossy(&o.stdout)));
-    *CACHE.lock().unwrap() = Some((Instant::now(), v.clone()));
+    *MAC_PROXY_CACHE.lock().unwrap() = Some((std::time::Instant::now(), v.clone()));
     v
 }
 
+#[cfg(target_os = "macos")]
+pub fn clear_proxy_cache() {
+    *MAC_PROXY_CACHE.lock().unwrap() = None;
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clear_proxy_cache() {}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 fn system_proxy() -> Option<(String, Vec<String>)> {
-    None
+    let raw = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))?;
+    let no = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
+    parse_env_proxy(&raw, &no)
+}
+
+/// Linux / 类 Unix 环境变量代理（HTTPS_PROXY / HTTP_PROXY + NO_PROXY），只认 HTTP(S) 代理
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn parse_env_proxy(raw: &str, no_proxy: &str) -> Option<(String, Vec<String>)> {
+    let server = clean_addr(raw)?;
+    let bypass = no_proxy
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| if s.starts_with('.') { format!("*{s}") } else { s })
+        .collect();
+    Some((server, bypass))
 }
 
 /// scutil --proxy 的输出：优先 HTTPS 代理，没有再用 HTTP 代理；ExceptionsList 是不走代理的名单
@@ -115,6 +213,7 @@ fn parse_scutil(t: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// "127.0.0.1:7890" 或 "http=…;https=…;socks=…"：取 HTTPS 的，没有就取 HTTP 的（只有 SOCKS 时不用）
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_server(v: &str) -> Option<String> {
     let v = v.trim();
     let pick = if v.contains('=') {
@@ -149,10 +248,20 @@ pub async fn dial(host: &str, port: u16) -> Result<(TcpStream, bool), String> {
     dial_by(pick(&mode, system_proxy, host), host, port).await
 }
 
+/// 给长连接（IMAP / 代理隧道）打开内核 TCP Keepalive：休眠唤醒或代理节点静默断流时，
+/// 1~2 分钟内就能被系统发现并触发静默重连，不用干等 9 分钟 IDLE 超时
+fn enable_keepalive(s: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&ka);
+}
+
 /// via：（代理地址, 是否严格）。严格时代理连不上或拒绝都直接报错，不退回直连
 async fn dial_by(via: Option<(String, bool)>, host: &str, port: u16) -> Result<(TcpStream, bool), String> {
     if let Some((proxy, strict)) = via {
         if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(proxy.as_str())).await {
+            enable_keepalive(&s);
             let first = match tokio::time::timeout(Duration::from_secs(20), tunnel(s, host, port)).await {
                 Ok(Ok(s)) => return Ok((s, true)),
                 Ok(Err(e)) => tr!("经代理 {proxy} 连 {host}:{port} 失败：{e}", "Connecting to {host}:{port} through proxy {proxy} failed: {e}"),
@@ -181,10 +290,12 @@ async fn dial_by(via: Option<(String, bool)>, host: &str, port: u16) -> Result<(
 
 /// 不走代理直连（代理节点封了某些端口时用，比如不少节点封 SMTP 的 587）
 pub async fn dial_direct(host: &str, port: u16) -> Result<TcpStream, String> {
-    tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host, port)))
+    let s = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host, port)))
         .await
         .map_err(|_| tr!("连接 {host}:{port} 超时", "Connecting to {host}:{port} timed out"))?
-        .map_err(|e| tr!("连不上 {host}:{port}：{e}", "Can't connect to {host}:{port}: {e}"))
+        .map_err(|e| tr!("连不上 {host}:{port}：{e}", "Can't connect to {host}:{port}: {e}"))?;
+    enable_keepalive(&s);
+    Ok(s)
 }
 
 async fn tunnel(mut s: TcpStream, host: &str, port: u16) -> Result<TcpStream, String> {
@@ -305,5 +416,41 @@ mod tests {
         let mut g = [0u8; 12];
         s.read_exact(&mut g).await.unwrap();
         assert_eq!(&g, b"* OK hello\r\n");
+    }
+
+    #[test]
+    fn env_proxy_formats() {
+        let (s, b) = parse_env_proxy("http://127.0.0.1:7890/", "localhost, .corp.cn, 127.0.0.1").unwrap();
+        assert_eq!(s, "127.0.0.1:7890");
+        assert!(bypassed("mail.corp.cn", &b));
+        assert!(bypassed("localhost", &b));
+        assert!(!bypassed("api.openai.com", &b));
+        assert!(parse_env_proxy("socks5://127.0.0.1:1080", "").is_none());
+    }
+
+    /// 同一个 http_client() 在切换代理设置后立刻生效，不用重启（issue #16）
+    #[tokio::test]
+    async fn http_client_follows_proxy_changes() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+            req
+        });
+        let client = http_client().unwrap();
+        // 先设成自定义代理，发往外部域名应该走到本地假代理
+        configure("custom", &addr.to_string());
+        let body = client.get("http://proxy-test.invalid/v1/models").timeout(Duration::from_secs(5)).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "ok");
+        let got = srv.await.unwrap();
+        assert!(got.starts_with("GET http://proxy-test.invalid/v1/models"), "{got}");
+        // 再切回不用代理，同一个 client 对外域名不应再走代理
+        configure("off", "");
+        assert_eq!(proxy_for("proxy-test.invalid"), None);
+        configure("system", "");
     }
 }

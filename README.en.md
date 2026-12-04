@@ -123,7 +123,8 @@ Kojoo Mail works fine without AI, too: then it's simply a clean, lightweight mul
 
 Turn on the switch in Settings → AI & models → External AI agents (MCP), then copy the config snippet shown there into the MCP settings of an agent such as Claude Desktop or Cursor. The agent can then search and read the mail and AI notes already synced to this computer.
 
-- **Read-only**: it cannot send, delete or move email
+- **Read-only by default**
+- Optionally turn on “Let AI agents write drafts and organize mail”: the agent can save drafts (never sent; you review and send them), mark mail read or unread, and move mail between folders. It can never send or delete mail, and Kojoo Mail has to be running
 - **Off by default**; mailboxes with "Allow AI" turned off stay invisible to the agent
 
 ## Download

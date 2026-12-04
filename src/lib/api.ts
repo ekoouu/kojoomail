@@ -26,7 +26,7 @@ export type Settings = {
   theme: 'system' | 'light' | 'dark'; fontSize: number; density: 'compact' | 'standard' | 'cozy'; serifTitles: boolean
   autostart: boolean; closeToTray: boolean; defaultAccount: number | null; notify: 'important' | 'all' | 'none'
   remoteImages: 'ask' | 'always'; undoSendSecs: number
-  notifyPreview: boolean; aiProvider: string; aiBase: string; aiModel: string; aiModelFine: string; aiModelBackup: string; aiAuto: boolean; aiTodos: boolean; aiScope: 'skip_bulk' | 'all' | 'important'; aiDailyLimit: number
+  notifyPreview: boolean; notifySound: boolean; aiProvider: string; aiBase: string; aiModel: string; aiModelFine: string; aiModelBackup: string; aiAuto: boolean; aiTodos: boolean; aiScope: 'skip_bulk' | 'all' | 'important'; aiDailyLimit: number
   /** 自定义要求：追加到批注、起草回复、跟进邮件的提示词末尾 */
   aiCustom: string
   language: 'auto' | 'zh' | 'en'
@@ -36,6 +36,8 @@ export type Settings = {
   proxyMode: 'system' | 'off' | 'custom'; proxyAddr: string
   /** 允许外部 AI Agent 通过 MCP 只读本机邮件（默认关） */
   mcpRead: boolean
+  /** 允许外部 AI Agent 通过 MCP 存草稿、标已读、移动邮件（默认关） */
+  mcpWrite: boolean
 }
 /** 发票台账的筛选：购买方 / 销售方传空字符串 = 没读出来的那些；日期是开票日期 YYYY-MM-DD */
 export type InvoiceFilter = { buyer?: string; seller?: string; accountId?: number; from?: string; to?: string; q?: string; onlyCheck?: boolean; hidden?: boolean; project?: number }
@@ -65,7 +67,7 @@ export type Todo = {
 export type Att = { idx: number; name: string; size: number; mime: string; inline: boolean }
 export type MsgFull = MsgLite & { cc: Addr[]; replyTo: string; msgid: string; refs: string; inReplyTo: string; text: string; html: string; atts: Att[]; ai: AiResult | null; aiPending: boolean; todos: Todo[]; code: string }
 export type Draft = { id: number; accountId: number | null; to: Addr[]; cc: Addr[]; bcc: Addr[]; subject: string; body: string; replyMsg: number | null; mode: string; updated: number; attachments: string[]; quote: string; sig: number }
-export type ListQuery = { view: 'all' | 'important' | 'later' | 'bills' | 'followup' | 'sent' | 'folder'; accountId?: number | null; folderId?: number | null; filter?: string; search?: string; maxId?: number | null; threads?: boolean; offset: number; limit: number }
+export type ListQuery = { view: 'all' | 'important' | 'later' | 'bills' | 'followup' | 'sent' | 'folder'; accountId?: number | null; folderId?: number | null; filter?: string; search?: string; maxId?: number | null; threads?: boolean; keepId?: number | null; offset: number; limit: number }
 export type DigestItem = { id: number; accountId: number; who: string; subject: string; summary: string; date: number; seen: boolean; high: boolean }
 export type DigestTodo = { id: number; msgId: number | null; text: string; due: number | null }
 export type Digest = { reply: DigestItem[]; bills: DigestItem[]; todos: DigestTodo[]; followups: DigestItem[]; followupTotal: number; bulkUnread: number; newCount: number }

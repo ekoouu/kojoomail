@@ -1,6 +1,6 @@
 [package]
 name = "kojoomail"
-version = "0.3.6"
+version = "0.3.7"
 description = "Kojoo Mail - 多邮箱 + AI 的桌面邮件客户端"
 authors = ["Eko"]
 license = "AGPL-3.0-or-later"
@@ -23,6 +23,7 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["n
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+socket2 = "0.6"
 futures = "0.3"
 async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
 tokio-native-tls = "0.3"
@@ -36,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "nat
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = "0.3"
-keyring = { version = "3", features = ["windows-native", "apple-native"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 anyhow = "1"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
@@ -59,6 +60,6 @@ panic = "abort"
 # 和 tauri/wry 同版本，不额外编译：用来在缩到托盘时让 WebView2 降内存
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Gdi"] }
 # 读系统代理设置（reqwest 跟随系统代理时已经编进来了）
 windows-registry = "0.6"

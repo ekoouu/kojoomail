@@ -109,10 +109,10 @@ function GuideZh() {
       <section>
         <h2 className="gh">后台和隐私</h2>
         <div className="group sq">
-          <Item k="关掉窗口">{IS_MAC ? '关掉窗口后程序还在后台收信，新邮件照样提醒；点 Dock 图标重新打开。要彻底退出按 ⌘Q。' : '默认缩到右下角托盘，新邮件照样提醒。要彻底退出：托盘图标右键 → 退出。'}</Item>
+          <Item k="关掉窗口">{IS_MAC ? '关掉窗口后程序还在后台收信，新邮件照样提醒；点 Dock 图标重新打开。要彻底退出按 ⌘Q。Dock 图标上的数字是收件箱里没读的邮件数。新邮件通知带提示音，不想要可以在 设置 → 通知与隐私 里关掉「新邮件提示音」。' : '默认缩到右下角托盘，新邮件照样提醒。要彻底退出：托盘图标右键 → 退出。'}</Item>
           <Item k="资源">每个邮箱只保持一条连接，有新邮件服务器会推送，不轮询；空闲时几乎不占 CPU。开机自启默认关，在设置 → 通用里开。</Item>
           <Item k="数据在哪">邮件缓存只在这台电脑；密码、授权码、AI 密钥存在{VAULT}（系统加密）。AI 用的是你自己的密钥，邮件只发给你配置的模型服务。</Item>
-          <Item k="给 AI Agent 用（MCP）">默认关闭。在设置 → AI 与模型 → 外部 AI Agent（MCP）里打开开关，把页面上的配置片段复制进 Agent（Claude Desktop、Cursor 等）的 MCP 配置，Agent 就能搜索、读取这台电脑上已同步的邮件和 AI 批注。只能读，不能发信、删除或移动；关了「允许发给 AI」的邮箱读不到；还没下载正文的邮件要先在 Kojoo Mail 里点开。</Item>
+          <Item k="给 AI Agent 用（MCP）">默认关闭。在设置 → AI 与模型 → 外部 AI Agent（MCP）里打开开关，把页面上的配置片段复制进 Agent（Claude Desktop、Cursor 等）的 MCP 配置，Agent 就能搜索、读取这台电脑上已同步的邮件和 AI 批注。默认只能读；再打开下面的「允许 AI Agent 写草稿和整理邮件」后，Agent 还能把信存进草稿（要你自己看过再点发送）、标已读 / 未读、移动到文件夹，这些要 Kojoo Mail 开着才办得了；不能发信、不能删除；关了「允许发给 AI」的邮箱读不到；还没下载正文的邮件要先在 Kojoo Mail 里点开。</Item>
         </div>
       </section>
 
@@ -214,10 +214,10 @@ function GuideEn() {
       <section>
         <h2 className="gh">Background and privacy</h2>
         <div className="group sq">
-          <Item k="Closing the window">{IS_MAC ? 'After you close the window the app keeps receiving mail in the background and still notifies you; click the Dock icon to reopen it. Press ⌘Q to quit completely.' : 'By default it goes to the tray at the bottom right and still notifies you of new mail. To quit completely: right-click the tray icon → Quit.'}</Item>
+          <Item k="Closing the window">{IS_MAC ? 'After you close the window the app keeps receiving mail in the background and still notifies you; click the Dock icon to reopen it. Press ⌘Q to quit completely. The number on the Dock icon is the unread count of your inbox. New mail notifications play a sound; turn off "New mail sound" in Settings → Notifications & privacy if you don\'t want it.' : 'By default it goes to the tray at the bottom right and still notifies you of new mail. To quit completely: right-click the tray icon → Quit.'}</Item>
           <Item k="Resources">Each mailbox keeps a single connection and the server pushes new mail, so nothing polls; CPU use is close to zero when idle. Start at login is off by default; turn it on in Settings → General.</Item>
           <Item k="Where data lives">Mail is cached on this computer only. Passwords, app passwords and AI keys are stored in {VAULT} (encrypted by the system). AI uses your own key, and email only goes to the model service you configured.</Item>
-          <Item k="For AI agents (MCP)">Off by default. Turn it on in Settings → AI &amp; models → External AI agents (MCP), then copy the configuration shown there into your agent’s MCP settings (Claude Desktop, Cursor, etc.). The agent can then search and read the mail and AI notes synced to this computer. Read only: it can’t send, delete or move mail; mailboxes with “Allow AI” turned off stay hidden; for mail whose body hasn’t been downloaded yet, open it in Kojoo Mail first.</Item>
+          <Item k="For AI agents (MCP)">Off by default. Turn it on in Settings → AI &amp; models → External AI agents (MCP), then copy the configuration shown there into your agent’s MCP settings (Claude Desktop, Cursor, etc.). The agent can then search and read the mail and AI notes synced to this computer. Read only by default. Turn on “Let AI agents write drafts and organize mail” below it and the agent can also save drafts (you review and send them yourself), mark mail read or unread, and move mail between folders while Kojoo Mail is running; it can never send or delete mail; mailboxes with “Allow AI” turned off stay hidden; for mail whose body hasn’t been downloaded yet, open it in Kojoo Mail first.</Item>
         </div>
       </section>
 

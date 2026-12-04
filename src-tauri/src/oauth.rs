@@ -78,15 +78,16 @@ pub struct Grant {
     pub email: String,
     pub refresh: String,
     pub access: String,
-    pub expires: Instant,
+    /// 墙上时钟 Unix 秒数（电脑休眠期间 Instant 可能停表，用墙上时间避免醒来后误用已过期的短期令牌）
+    pub expires: i64,
     /// 登录服务器说实际给了哪些权限，空格分隔；没返回就是 None
     pub scope: Option<String>,
 }
 
 /// 授权结果先放这里，前端拿票据来添加账号（长期授权不经过界面）
 static PENDING: Mutex<Option<HashMap<String, (Grant, Instant)>>> = Mutex::new(None);
-/// 内存里的短期令牌：(账号 id, 是否 Graph 令牌) → (令牌, 过期时间)
-static TOKENS: Mutex<Option<HashMap<(i64, bool), (String, Instant)>>> = Mutex::new(None);
+/// 内存里的短期令牌：(账号 id, 是否 Graph 令牌) → (令牌, 过期 Unix 秒数)
+static TOKENS: Mutex<Option<HashMap<(i64, bool), (String, i64)>>> = Mutex::new(None);
 /// Outlook 发信用的 Graph 令牌范围（用长期授权换）
 const GRAPH_SCOPE: &str = "https://graph.microsoft.com/Mail.Send offline_access";
 /// 同一时间只有一个浏览器登录流程；开新的会取消旧的
@@ -269,7 +270,7 @@ pub fn take(ticket: &str) -> Option<Grant> {
 
 /// 添加账号 / 重新登录后记下收信令牌，接下来的首次连接不用再换。这个账号旧的 Graph 令牌一并丢掉：
 /// 重新登录往往就是为了补同意发信权限，旧的不能再用
-pub fn remember(id: i64, access: String, expires: Instant) {
+pub fn remember(id: i64, access: String, expires: i64) {
     let mut g = TOKENS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     m.remove(&(id, true));
@@ -277,8 +278,14 @@ pub fn remember(id: i64, access: String, expires: Instant) {
 }
 
 /// 添加账号时已经换到的 Graph 令牌，留给第一次发信用
-pub fn remember_graph(id: i64, access: String, expires: Instant) {
+pub fn remember_graph(id: i64, access: String, expires: i64) {
     TOKENS.lock().unwrap().get_or_insert_with(HashMap::new).insert((id, true), (access, expires));
+}
+
+/// 内存里是否缓存了该账号尚未过期的 IMAP 短期令牌（用于判断是否值得静默换一次新令牌重试）
+pub fn has_cached(id: i64) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    TOKENS.lock().unwrap().as_ref().and_then(|m| m.get(&(id, false))).is_some_and(|(_, exp)| now < *exp)
 }
 
 pub fn forget(id: i64) {
@@ -298,21 +305,35 @@ struct Tokens {
     access: String,
     refresh: Option<String>,
     id_token: Option<String>,
-    expires: Instant,
+    expires: i64,
     scope: Option<String>,
 }
 
 async fn token_call(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) -> Result<Tokens, TokenErr> {
     let net = |m: String| TokenErr { auth: false, msg: m };
     let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
-    let r = http
-        .post(url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(body)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| net(tr!("连不上登录服务器：{e}", "Can't reach the sign-in server: {e}")))?;
+    let send = |c: &reqwest::Client| {
+        c.post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body.clone())
+            .timeout(Duration::from_secs(30))
+            .send()
+    };
+    let r = match send(http).await {
+        Ok(r) => r,
+        Err(e) if crate::net::http_fallback_direct(url, &e) => {
+            crate::applog::info("登录换令牌经系统代理失败，改直连再试");
+            send(crate::net::http_direct())
+                .await
+                .map_err(|e2| net(tr!("连不上登录服务器：{e2}", "Can't reach the sign-in server: {e2}")))?
+        }
+        Err(e) => {
+            if let Some(msg) = crate::net::custom_proxy_err(url, &e) {
+                return Err(net(msg));
+            }
+            return Err(net(tr!("连不上登录服务器：{e}", "Can't reach the sign-in server: {e}")));
+        }
+    };
     let status = r.status();
     let v: serde_json::Value = r.json().await.map_err(|e| net(tr!("登录服务器返回的内容看不懂：{e}", "Unexpected response from the sign-in server: {e}")))?;
     if !status.is_success() {
@@ -325,11 +346,12 @@ async fn token_call(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) ->
     }
     let access = v["access_token"].as_str().ok_or_else(|| net(crate::i18n::t("登录服务器没有返回令牌", "The sign-in server didn't return a token").into()))?.to_string();
     let secs = v["expires_in"].as_u64().unwrap_or(3600);
+    let ttl = secs.saturating_sub(120).max(60) as i64;
     Ok(Tokens {
         access,
         refresh: v["refresh_token"].as_str().map(String::from),
         id_token: v["id_token"].as_str().map(String::from),
-        expires: Instant::now() + Duration::from_secs(secs.saturating_sub(120).max(60)),
+        expires: chrono::Utc::now().timestamp() + ttl,
         scope: v["scope"].as_str().map(String::from),
     })
 }
@@ -354,7 +376,7 @@ pub async fn graph_token(http: &reqwest::Client, id: i64) -> Result<String, Toke
 }
 
 /// 添加账号时（还没有账号 id）用刚拿到的长期授权试换 Graph 令牌，确认用户同意了发信权限。返回令牌和过期时间
-pub async fn graph_token_from(http: &reqwest::Client, refresh: &str) -> Result<(String, Instant), TokenErr> {
+pub async fn graph_token_from(http: &reqwest::Client, refresh: &str) -> Result<(String, i64), TokenErr> {
     let (sp, cid, csecret) = setup("outlook")?;
     let t = token_call(http, sp.token_url, &refresh_form("outlook", &sp, &cid, csecret.as_deref(), refresh, true)).await?;
     Ok((t.access, t.expires))
@@ -379,8 +401,9 @@ fn refresh_form<'a>(provider: &str, sp: &Spec, cid: &'a str, csecret: Option<&'a
 }
 
 async fn token_for(http: &reqwest::Client, id: i64, provider: &str, graph: bool) -> Result<String, TokenErr> {
+    let now = chrono::Utc::now().timestamp();
     if let Some((t, exp)) = TOKENS.lock().unwrap().as_ref().and_then(|m| m.get(&(id, graph)).cloned()) {
-        if Instant::now() < exp {
+        if now < exp {
             return Ok(t);
         }
     }

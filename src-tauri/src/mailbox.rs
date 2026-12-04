@@ -29,6 +29,8 @@ const INITIAL_MAX: usize = 800;
 /// 收件箱最新这么多封预取正文（预览和 AI 要用），其余点开再取
 const PREFETCH: usize = 40;
 const IDLE_SECS: u64 = 9 * 60;
+/// 一条连接用了这么久才断，算服务器到点收回（不是出了问题）：直接重连，界面上不报断线
+const ROUTINE_DROP_SECS: i64 = 120;
 const FULL_SYNC_SECS: i64 = 15 * 60;
 
 pub enum Op {
@@ -356,6 +358,7 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
         };
         set_status(&ctx, id, |s| s.state = "connecting".into());
         // 一键登录的账号：先用长期授权换短期令牌（换不到时同样分授权失效 / 网络问题）
+        let used_cached_oauth = cfg.oauth && oauth::has_cached(id);
         let auth = if cfg.oauth {
             oauth::access_token(&ctx.http, id, &cfg.provider).await.map(Auth::Bearer).map_err(|e| ConnErr { auth: e.auth, msg: e.msg })
         } else {
@@ -363,10 +366,18 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
         };
         // 用户改密码 / 重新登录时版本号会加一（见 secret::cred_gen）
         let base = secret::cred_gen(id);
-        let res = match auth {
+        let mut res = match auth {
             Ok(a) => connect(&cfg.host, cfg.port, &cfg.username, &a).await,
             Err(e) => Err(e),
         };
+        // 缓存里的短期令牌偶尔会被服务器提前失效（或休眠唤醒边界）：静默换一次新令牌立刻重试，不误报红色「授权失效」
+        if used_cached_oauth && matches!(&res, Err(e) if e.auth) {
+            oauth::forget(id);
+            res = match oauth::access_token(&ctx.http, id, &cfg.provider).await {
+                Ok(t) => connect(&cfg.host, cfg.port, &cfg.username, &Auth::Bearer(t)).await,
+                Err(e) => Err(ConnErr { auth: e.auth, msg: e.msg }),
+            };
+        }
         match res {
             Err(e) => {
                 log_line(&ctx, id, tr!("连接失败：{}", "Connection failed: {}", e.msg));
@@ -445,13 +456,34 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
                     Err(e) => {
                         let e = readable(&e.to_string());
                         log_line(&ctx, id, tr!("连接中断：{e}", "Connection lost: {e}"));
+                        // 连了好一阵才断：多半是服务器到点主动断开（实测 Outlook 约 72 分钟一次、QQ 约 2 小时一次），马上重连就好。
+                        // 不报「网络断开」，排着的操作也不退回，重连上接着做；真连不上时由上面「连接失败」那条路报
+                        if now() - started >= ROUTINE_DROP_SECS {
+                            serve_fails = 0;
+                            set_status(&ctx, id, |s| { s.state = "connecting".into(); s.error.clear(); s.error_kind.clear(); });
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                _ = stop.notified() => return,
+                            }
+                            continue;
+                        }
                         set_status(&ctx, id, |s| { s.state = "offline".into(); s.error_kind = "network".into(); s.error = e.clone(); });
-                        // 连上没多久又出错（多半每次都会错）：越等越久，别每 5 秒重来一遍
-                        serve_fails = if now() - started < 120 { serve_fails + 1 } else { 1 };
+                        // 连上没多久又出错（多半每次都会错）：越等越久，别每 5 秒重来一遍；点「重试」或改代理时立刻打断睡眠
+                        serve_fails += 1;
                         let wait = (5u64 << (serve_fails - 1).min(6)).min(300);
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
-                            _ = stop.notified() => return,
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(deadline) => break,
+                                _ = wake.notified() => {
+                                    park_ops(rx.as_mut().unwrap(), &mut backlog, crate::i18n::t("邮件服务器暂时连不上", "Can't reach the mail server right now"));
+                                    if force.swap(false, Ordering::Relaxed) {
+                                        serve_fails = 0;
+                                        break;
+                                    }
+                                }
+                                _ = stop.notified() => return,
+                            }
                         }
                         park_ops(rx.as_mut().unwrap(), &mut backlog, crate::i18n::t("邮件服务器暂时连不上", "Can't reach the mail server right now"));
                     }
