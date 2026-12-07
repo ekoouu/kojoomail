@@ -3,7 +3,7 @@ import { Icon } from '../icons'
 import { useApp } from '../store'
 import { api, errText } from '../lib/api'
 import { ACCOUNT_COLORS, ago, fullTime } from '../lib/format'
-import { PROVIDERS, canOAuth, guessHosts, methodOf, providerFor, type Provider } from '../lib/providers'
+import { PROVIDERS, canOAuth, guessHosts, methodOf, preferOAuth, providerFor, type Provider } from '../lib/providers'
 import { Kojoo, Sheet } from '../ui'
 import { L } from '../lib/i18n'
 
@@ -33,14 +33,14 @@ export function AddAccount() {
   const [h, setH] = useState({ imapHost: p.imapHost, imapPort: p.imapPort, smtpHost: p.smtpHost, smtpPort: p.smtpPort, smtpTls: p.smtpTls, username: '' })
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  // Gmail 也能改用应用专用密码
-  const [usePass, setUsePass] = useState(false)
+  // Gmail 默认走应用专用密码（Google 未审核 OAuth 已达 100 人上限），已授权老用户可切回一键登录
+  const [usePass, setUsePass] = useState(() => !preferOAuth(preset || PROVIDERS[0], s.oauth))
   // 浏览器里正在登录
   const [waiting, setWaiting] = useState(false)
   const oauthOn = canOAuth(p, s.oauth) && !usePass
   const unavailable = !!p.oauth && !canOAuth(p, s.oauth) && p.id === 'outlook'
 
-  useEffect(() => { setH({ imapHost: p.imapHost, imapPort: p.imapPort, smtpHost: p.smtpHost, smtpPort: p.smtpPort, smtpTls: p.smtpTls, username: '' }); setErr(''); setUsePass(false); if (p.id === 'imap') setAdv(true) }, [p.id])
+  useEffect(() => { setH({ imapHost: p.imapHost, imapPort: p.imapPort, smtpHost: p.smtpHost, smtpPort: p.smtpPort, smtpTls: p.smtpTls, username: '' }); setErr(''); setUsePass(!preferOAuth(p, s.oauth)); if (p.id === 'imap') setAdv(true) }, [p.id])
   // 关掉窗口时，浏览器那边的登录也不再等
   useEffect(() => () => { api.oauthCancel().catch(() => {}) }, [])
   // 输入邮箱后自动识别服务商 / 猜服务器
@@ -81,19 +81,21 @@ export function AddAccount() {
     } catch (e) { const t = errText(e); if (!isCancel(t)) setErr(t) } finally { setBusy(false); setWaiting(false) }
   }
   const submit = async () => {
+    if (busy) return
     if (oauthOn) return oauthSubmit()
     if (unavailable) return
     setErr('')
     if (!name.trim()) { setErr(L('请填写发件人名字', 'Enter a sender name')); return }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { setErr(L('邮箱地址不对', 'That email address doesn\'t look right')); return }
-    if (!pass) { setErr(L(`请填写${p.codeLabel}`, `Enter the ${p.codeLabel}`)); return }
+    const cleanPass = p.id === 'gmail' ? pass.replace(/\s+/g, '') : pass
+    if (!cleanPass) { setErr(L(`请填写${p.codeLabel}`, `Enter the ${p.codeLabel}`)); return }
     if (!h.imapHost || !h.smtpHost) { setErr(L('请填写收信和发信服务器', 'Enter the incoming and outgoing servers')); setAdv(true); return }
     // 收信只支持直接加密连接（SSL），143 这种明文再升级的端口连不上
     if (h.imapPort === 143) { setErr(L('收信服务器请用 SSL 加密端口（一般是 993），143 端口暂不支持', 'Use the SSL port for the incoming server (usually 993). Port 143 isn\'t supported yet.')); setAdv(true); return }
     setBusy(true)
     try {
       await api.addAccount({
-        email: email.trim(), password: pass, provider: p.id, displayName: name.trim(), label: label.trim() || p.name, color,
+        email: email.trim(), password: cleanPass, provider: p.id, displayName: name.trim(), label: label.trim() || p.name, color,
         username: h.username || undefined, imapHost: h.imapHost.trim(), imapPort: h.imapPort, smtpHost: h.smtpHost.trim(), smtpPort: h.smtpPort, smtpTls: h.smtpTls, saveSent: p.saveSent,
       })
       await done()
@@ -143,7 +145,7 @@ export function AddAccount() {
               <div style={{ fontSize: 13, lineHeight: 1.65 }}>
                 <div style={{ fontWeight: 600 }}>{L(`用${p.oauth!.brand}账号登录`, `Sign in with your ${p.oauth!.brand} account`)}</div>
                 <div style={{ color: 'var(--sec)' }}>{L(`点「在浏览器中登录」，在${p.oauth!.brand}的页面登录并允许 Kojoo Mail 收发邮件，完成后自动回到这里。密码只在${p.oauth!.brand}的页面上输入，Kojoo Mail 拿不到。`, `Click "Sign in with browser", sign in on ${p.oauth!.brand}'s page and allow Kojoo Mail to send and receive email. You'll come back here automatically. Your password is only entered on ${p.oauth!.brand}'s page; Kojoo Mail never sees it.`)}</div>
-                {p.id === 'gmail' && <div style={{ color: 'var(--sec)' }}>{L('国内需要能访问谷歌的网络。谷歌页面如果提示「Google 尚未验证此应用」，点「高级 → 转至 Kojoo Mail」继续即可；不放心也可以点下面的「改用应用专用密码」。', 'You need a network that can reach Google. If Google says "Google hasn\'t verified this app", click Advanced → Go to Kojoo Mail to continue, or use "Use an app password instead" below.')}</div>}
+                {p.id === 'gmail' && <div style={{ color: 'var(--amber-text)', marginTop: 4 }}>{L('Google 对未审核应用限制 100 位授权用户，目前名额已满，新账号会提示「This app is blocked」。仅此前已授权过的老账号可继续使用；新账号请点下方「改用应用专用密码」。', 'Google limits unverified apps to 100 users and the cap is reached, so new accounts will see "This app is blocked". Only previously authorized accounts can use this; new accounts should use an app password below.')}</div>}
                 {p.id === 'outlook' && (
                   <div style={{ marginTop: 6 }}>
                     <span style={{ fontWeight: 600 }}>{L('登录前先打开 IMAP：', 'Turn on IMAP first: ')}</span>
@@ -185,7 +187,7 @@ export function AddAccount() {
         </button>}
         {p.id === 'gmail' && canOAuth(p, s.oauth) && (
           <button className="btn link sm" style={{ marginLeft: 'auto', color: 'var(--ink-2)' }} disabled={busy} onClick={() => { setUsePass(!usePass); setErr('') }}>
-            {usePass ? L('改用一键登录', 'Use one-click sign-in instead') : L('改用应用专用密码', 'Use an app password instead')}
+            {usePass ? L('已授权老用户？改用一键登录', 'Previously authorized? Use one-click sign-in') : L('改用应用专用密码（推荐）', 'Use an app password (recommended)')}
           </button>
         )}
         </div>
@@ -216,15 +218,19 @@ export function RepairAccount() {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [showLog, setShowLog] = useState(false)
-  // 应用专用密码登录的 Gmail，也可以在这里改成一键登录
+  // 一键登录的 Gmail 可无损切到应用专用密码（不删账号、不丢本地邮件）
+  const [switchPass, setSwitchPass] = useState(false)
   const [switchOAuth, setSwitchOAuth] = useState(false)
+  useEffect(() => { setSwitchPass(false); setSwitchOAuth(false); setPass(''); setErr('') }, [a?.id])
   useEffect(() => () => { api.oauthCancel().catch(() => {}) }, [])
   if (!a) return null
   const p = PROVIDERS.find((x) => x.id === a.provider) || PROVIDERS[PROVIDERS.length - 1]
-  const viaOAuth = (a.auth === 'oauth' || switchOAuth) && canOAuth(p, s.oauth)
+  const viaOAuth = ((a.auth === 'oauth' && !switchPass) || switchOAuth) && canOAuth(p, s.oauth)
+  const canPass = a.auth !== 'oauth' || a.provider === 'gmail'
   const close = () => s.set({ repairAccount: null })
   const auth = st?.errorKind === 'auth' || !st || st.state !== 'offline'
   const submit = async () => {
+    if (busy) return
     if (viaOAuth) {
       setBusy(true); setErr('')
       try {
@@ -235,9 +241,10 @@ export function RepairAccount() {
       } catch (e) { const t = errText(e); if (!isCancel(t)) setErr(t) } finally { setBusy(false) }
       return
     }
-    if (!pass) { setErr(L(`请填写新的${p.codeLabel}`, `Enter the new ${p.codeLabel}`)); return }
+    const cleanPass = a.provider === 'gmail' ? pass.replace(/\s+/g, '') : pass
+    if (!cleanPass) { setErr(L(`请填写新的${p.codeLabel}`, `Enter the new ${p.codeLabel}`)); return }
     setBusy(true); setErr('')
-    try { await api.updateAccount(a.id, { password: pass }); close(); s.toast(L('已重新连接，正在补齐邮件', 'Reconnected. Catching up on mail…')) } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+    try { await api.updateAccount(a.id, { password: cleanPass }); await s.refreshMeta(); close(); s.toast(L('已重新连接，正在补齐邮件', 'Reconnected. Catching up on mail…')) } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
   }
   const what = a.auth === 'oauth' ? L('登录授权', 'sign-in authorization') : p.codeLabel
   return (
@@ -269,21 +276,33 @@ export function RepairAccount() {
           </div>
         )}
         {auth && viaOAuth && (
-          <div className="row" style={{ alignItems: 'flex-start', gap: 12, fontSize: 13, lineHeight: 1.65 }}>
-            <Icon name="lock" style={{ marginTop: 2, flex: 'none' }} />
-            <div style={{ color: 'var(--sec)' }}>{L('点「在浏览器中登录」，用 ', `Click "Sign in with browser", sign in to your ${p.oauth!.brand} account as `)}<span style={{ color: 'var(--ink)' }}>{a.email}</span>{L(`登录${p.oauth!.brand}账号并允许访问，完成后自动回到这里。`, ' and allow access. You\'ll come back here automatically.')}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="row" style={{ alignItems: 'flex-start', gap: 12, fontSize: 13, lineHeight: 1.65 }}>
+              <Icon name="lock" style={{ marginTop: 2, flex: 'none' }} />
+              <div style={{ color: 'var(--sec)' }}>{L('点「在浏览器中登录」，用 ', `Click "Sign in with browser", sign in to your ${p.oauth!.brand} account as `)}<span style={{ color: 'var(--ink)' }}>{a.email}</span>{L(`登录${p.oauth!.brand}账号并允许访问，完成后自动回到这里。`, ' and allow access. You\'ll come back here automatically.')}</div>
+            </div>
+            {a.provider === 'gmail' && (
+              <button className="btn link sm" style={{ alignSelf: 'flex-start', color: 'var(--ink-2)' }} disabled={busy} onClick={() => { setSwitchPass(true); setSwitchOAuth(false); setErr('') }}>
+                {L('无法授权？改用应用专用密码（保留本地邮件）', 'Blocked? Switch to an app password (keeps local mail)')}
+              </button>
+            )}
           </div>
         )}
-        {auth && !viaOAuth && a.auth === 'oauth' && <div style={{ fontSize: 13, color: 'var(--sec)' }}>{L(`这个版本没有配置${p.oauth?.brand ?? ''}登录，没法重新授权。`, `This build isn't set up for ${p.oauth?.brand ?? ''} sign-in, so it can't be re-authorized.`)}</div>}
-        {auth && !viaOAuth && a.auth !== 'oauth' && (
+        {auth && !viaOAuth && !canPass && <div style={{ fontSize: 13, color: 'var(--sec)' }}>{L(`这个版本没有配置${p.oauth?.brand ?? ''}登录，没法重新授权。`, `This build isn't set up for ${p.oauth?.brand ?? ''} sign-in, so it can't be re-authorized.`)}</div>}
+        {auth && !viaOAuth && canPass && (
           <div>
             <div className="row" style={{ marginBottom: 6 }}>
-              <label className="label" htmlFor="r-pass" style={{ margin: 0 }}>{L(`新的${p.codeLabel}`, `New ${p.codeLabel}`)}</label>
-              {p.helpUrl && <button className="btn link sm" style={{ marginLeft: 'auto', height: 18 }} onClick={() => api.openUrl(p.helpUrl!)}>{L('在哪里找？', 'Where do I find it?')}</button>}
+              <label className="label" htmlFor="r-pass" style={{ margin: 0 }}>{a.auth === 'oauth' ? p.codeLabel : L(`新的${p.codeLabel}`, `New ${p.codeLabel}`)}</label>
+              {p.helpUrl && <button className="btn link sm" style={{ marginLeft: 'auto', height: 18 }} onClick={() => api.openUrl(p.helpUrl!)}>{p.helpLabel ?? L('在哪里找？', 'Where do I find it?')}</button>}
             </div>
-            <input id="r-pass" className="field" type="password" value={pass} autoFocus onChange={(e) => setPass(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && submit()} placeholder={L(`粘贴新的${p.codeLabel}`, `Paste the new ${p.codeLabel}`)} />
+            <input id="r-pass" className="field" type="password" value={pass} autoFocus onChange={(e) => setPass(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && submit()} placeholder={L(`粘贴${a.auth === 'oauth' ? '' : '新的'}${p.codeLabel}`, `Paste the ${a.auth === 'oauth' ? '' : 'new '}${p.codeLabel}`)} />
             <div className="hint">{p.help}</div>
-            {canOAuth(p, s.oauth) && <button className="btn link sm" style={{ marginTop: 8, color: 'var(--ink-2)' }} onClick={() => { setSwitchOAuth(true); setErr('') }}>{L('改用一键登录', 'Use one-click sign-in instead')}</button>}
+            {a.auth === 'oauth' && canOAuth(p, s.oauth) && (
+              <button className="btn link sm" style={{ marginTop: 8, color: 'var(--ink-2)' }} onClick={() => { setSwitchPass(false); setErr('') }}>{L('返回一键登录', 'Back to one-click sign-in')}</button>
+            )}
+            {a.auth !== 'oauth' && preferOAuth(p, s.oauth) && (
+              <button className="btn link sm" style={{ marginTop: 8, color: 'var(--ink-2)' }} onClick={() => { setSwitchOAuth(true); setErr('') }}>{L('改用一键登录', 'Use one-click sign-in instead')}</button>
+            )}
           </div>
         )}
         {err && <div className="err">{err}</div>}
@@ -291,7 +310,7 @@ export function RepairAccount() {
       <div className="sh-foot">
         {(st?.state === 'offline' || st?.errorKind === 'store') && <button className="btn link sq" onClick={() => { api.retryAccount(a.id); close() }}>{L('立即重试', 'Retry now')}</button>}
         <button className="btn sq" style={{ marginLeft: 'auto' }} onClick={close}>{L('稍后处理', 'Later')}</button>
-        {auth && (viaOAuth || a.auth !== 'oauth') && <button className="btn primary sq" disabled={busy} onClick={submit}>{busy ? (viaOAuth ? L('等浏览器里完成登录…', 'Waiting for the browser…') : L('正在验证…', 'Verifying…')) : viaOAuth ? L('在浏览器中登录', 'Sign in with browser') : L('重新连接', 'Reconnect')}</button>}
+        {auth && (viaOAuth || canPass) && <button className="btn primary sq" disabled={busy} onClick={submit}>{busy ? (viaOAuth ? L('等浏览器里完成登录…', 'Waiting for the browser…') : L('正在验证…', 'Verifying…')) : viaOAuth ? L('在浏览器中登录', 'Sign in with browser') : L('重新连接', 'Reconnect')}</button>}
       </div>
     </Sheet>
   )

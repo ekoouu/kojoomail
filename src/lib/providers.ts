@@ -31,7 +31,9 @@ export const PROVIDERS: Provider[] = [
   {
     id: 'gmail', name: 'Gmail', glyph: 'G', method: L('应用专用密码', 'App password'), imapHost: 'imap.gmail.com', imapPort: 993, smtpHost: 'smtp.gmail.com', smtpPort: 465, smtpTls: true,
     saveSent: false, domains: ['gmail.com', 'googlemail.com'], codeLabel: L('应用专用密码', 'app password'),
-    help: L('先给谷歌账号开两步验证，再到「谷歌账号 → 安全 → 应用专用密码」生成 16 位密码。国内需要能访问谷歌的网络。', 'Turn on 2-Step Verification for your Google account, then go to Google Account → Security → App passwords to generate a 16-character password. You need a network that can reach Google.'), helpUrl: 'https://myaccount.google.com/apppasswords',
+    help: L('1. 先给 Google 账号开启「两步验证」；2. 点右上角链接新建一个应用名称（如 Kojoo Mail），复制生成的 16 位密码直接粘贴（空格会自动去掉）。不是谷歌登录密码；国内需要能访问谷歌的网络。', '1. Turn on 2-Step Verification on your Google account; 2. Click the link above, create an app password (e.g. Kojoo Mail), and paste the 16-character code here (spaces are ignored). It is not your Google login password.'),
+    helpUrl: 'https://myaccount.google.com/apppasswords',
+    helpLabel: L('去生成应用专用密码', 'Create app password'),
     oauth: { brand: L('谷歌', 'Google') },
   },
   {
@@ -56,7 +58,9 @@ export const PROVIDERS: Provider[] = [
 
 /** 这个邮箱现在能不能一键登录 */
 export const canOAuth = (p: Provider, enabled: string[]) => !!p.oauth && enabled.includes(p.id)
-export const methodOf = (p: Provider, enabled: string[]) => (canOAuth(p, enabled) ? L('一键登录', 'One-click sign-in') : p.id === 'outlook' ? L('暂不可用', 'Not available') : p.method)
+/** 新添加账号时是否默认走一键登录（Gmail 因 Google 未审核应用 100 用户上限，默认改用应用专用密码；已授权老用户仍可保留/重连） */
+export const preferOAuth = (p: Provider, enabled: string[]) => canOAuth(p, enabled) && p.id !== 'gmail'
+export const methodOf = (p: Provider, enabled: string[]) => (preferOAuth(p, enabled) ? L('一键登录', 'One-click sign-in') : p.id === 'outlook' ? L('暂不可用', 'Not available') : p.method)
 
 export const providerFor = (email: string) => {
   const d = email.split('@')[1]?.toLowerCase() || ''

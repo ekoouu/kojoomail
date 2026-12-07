@@ -9,8 +9,8 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
 use tauri_plugin_notification::NotificationExt;
@@ -437,6 +437,28 @@ fn finish_notify(ctx: &Arc<Ctx>, id: i64, ai: Option<(&str, &str, String)>) {
     notify_msg(ctx, id, ai.map(|x| x.2));
 }
 
+/// 系统通知 id → 邮件 id（上限 500 条循环淘汰，供点击通知直达邮件使用）
+static NOTIF_MAP: OnceLock<Mutex<(i32, VecDeque<i32>, HashMap<i32, i64>)>> = OnceLock::new();
+
+fn alloc_notif_id(msg_id: i64) -> i32 {
+    let lock = NOTIF_MAP.get_or_init(|| Mutex::new((0, VecDeque::new(), HashMap::new())));
+    let mut g = lock.lock().unwrap();
+    let nid = if g.0 >= i32::MAX - 1 { 1 } else { g.0 + 1 };
+    g.0 = nid;
+    if g.1.len() >= 500 {
+        if let Some(old) = g.1.pop_front() {
+            g.2.remove(&old);
+        }
+    }
+    g.1.push_back(nid);
+    g.2.insert(nid, msg_id);
+    nid
+}
+
+pub fn notif_msg_id(nid: i32) -> Option<i64> {
+    NOTIF_MAP.get()?.lock().unwrap().2.get(&nid).copied()
+}
+
 pub fn notify_msg(ctx: &Ctx, id: i64, summary: Option<String>) {
     let row: Option<(String, String, String, String, String)> = {
         let st = ctx.store.lock().unwrap();
@@ -465,7 +487,8 @@ pub fn notify_msg(ctx: &Ctx, id: i64, summary: Option<String>) {
     if !s.notify_preview {
         body = crate::i18n::t("有一封新邮件", "New email").into();
     }
-    let mut n = ctx.app.notification().builder().title(format!("{who} · {label}")).body(body);
+    let nid = alloc_notif_id(id);
+    let mut n = ctx.app.notification().builder().id(nid).title(format!("{who} · {label}")).body(body);
     // Mac 上不带提示音名字通知就是无声的；这个名字是系统默认提示音。Windows 的通知本来就有声音，所以不传
     if cfg!(target_os = "macos") && s.notify_sound {
         n = n.sound("NSUserNotificationDefaultSoundName");

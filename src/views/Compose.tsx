@@ -3,7 +3,7 @@ import { ask } from '../lib/ask'
 import { open as pickFiles } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { Icon } from '../icons'
-import { useApp, pendingSends } from '../store'
+import { useApp, pendingSends, composeSaver } from '../store'
 import { api, errText, type Addr, type DraftIn } from '../lib/api'
 import { parseAddrs, validEmail, fullTime } from '../lib/format'
 import { mailHtml, previewHtml, quoteText, textWithSig } from '../lib/md'
@@ -61,14 +61,20 @@ export default function Compose() {
   const [noSig, setNoSig] = useState(initial.noSig)
   const [showQuote, setShowQuote] = useState(false)
   const [mode, setMode] = useState<'edit' | 'preview'>('edit')
+  const [rcInput, setRcInput] = useState({ to: '', cc: '', bcc: '' })
   const [files, setFiles] = useState<string[]>(initial.files)
   const [dragging, setDragging] = useState(false)
   const [draftId, setDraftId] = useState<number | null>(c.draftId ?? null)
+  const draftIdRef = useRef<number | null>(c.draftId ?? null)
   const [savedAt, setSavedAt] = useState<number | null>(null)
   const [aiOpen, setAiOpen] = useState(s.aiConfigured)
   const [aiBusy, setAiBusy] = useState('')
   const [tone, setTone] = useState('pro')
-  const dirty = useRef(false)
+  const dirtyVer = useRef(0)
+  const savedVer = useRef(0)
+  const saveChain = useRef<Promise<void>>(Promise.resolve())
+  const discarded = useRef(false)
+  const closing = useRef(false)
   const sending = useRef(false)
   const bodyRef = useRef<HTMLTextAreaElement>(null)
   const menu = useMenu()
@@ -79,41 +85,119 @@ export default function Compose() {
   const withSig = textWithSig(body, sig, !initial.quote.trim())
   const preview = useMemo(() => mode === 'preview' ? previewHtml(body, sig) : '', [mode, body, sig])
 
+  const mergePending = (list: Addr[], raw: string) => {
+    const t = raw.trim()
+    if (!t) return list
+    const extra = parseAddrs(t).filter((x) => !list.some((y) => y.email.toLowerCase() === x.email.toLowerCase()))
+    return extra.length ? [...list, ...extra] : list
+  }
+
   // 草稿里正文、引用、带不带签名分开存（不把签名写进正文：之后改了签名、换了账号，打开草稿用的是新的）
   const draft = (): DraftIn => ({
-    id: draftId, accountId, to: rc.to, cc: rc.cc, bcc: rc.bcc, subject,
-    body, quote: initial.quote, sig: noSig ? 2 : 1, html: '', replyMsg: initial.replyMsg, mode: initial.mode, attachments: files,
+    id: draftIdRef.current ?? draftId,
+    accountId,
+    to: mergePending(rc.to, rcInput.to),
+    cc: mergePending(rc.cc, rcInput.cc),
+    bcc: mergePending(rc.bcc, rcInput.bcc),
+    subject,
+    body,
+    quote: initial.quote,
+    sig: noSig ? 2 : 1,
+    html: '',
+    replyMsg: initial.replyMsg,
+    mode: initial.mode,
+    attachments: files,
   })
+  const touch = () => { dirtyVer.current++ }
 
-  // 自动存草稿：停止输入 2 秒后
+  const saveNow = (silent = true): Promise<void> => {
+    const run = async () => {
+      if (discarded.current) return
+      const snap = dirtyVer.current
+      if (snap <= savedVer.current) return
+      const d = draft()
+      if (!(d.body.trim() || d.subject.trim() || d.to.length || d.cc.length || d.bcc.length || d.attachments.length)) return
+      try {
+        const id = await api.saveDraft(d)
+        if (discarded.current) {
+          await api.deleteDraft(id).catch(() => {})
+          return
+        }
+        draftIdRef.current = id
+        setDraftId(id)
+        setSavedAt(Date.now())
+        // 仅推进到发起保存时的版本；保存期间如有新输入（dirtyVer > snap），保持脏状态
+        if (snap > savedVer.current) savedVer.current = snap
+        if (!silent) useApp.getState().toast(L('已存为草稿', 'Saved as draft'))
+      } catch { /* */ }
+    }
+    const next = saveChain.current.then(run, run)
+    saveChain.current = next
+    return next
+  }
+  const saveRef = useRef(saveNow)
+  saveRef.current = saveNow
+
+  // 自动存草稿：停止输入 2 秒后（走串行队列，避免与最小化/关闭/发送并发重复建草稿）
   useEffect(() => {
-    if (!dirty.current) return
-    const t = setTimeout(async () => {
-      try { const id = await api.saveDraft(draft()); setDraftId(id); setSavedAt(Date.now()) } catch { /* 忽略 */ }
-    }, 2000)
+    if (dirtyVer.current <= savedVer.current) return
+    const t = setTimeout(() => { saveRef.current(true) }, 2000)
     return () => clearTimeout(t)
-  }, [rc, subject, body, accountId, files, noSig])
-  const touch = () => { dirty.current = true }
+  }, [rc, rcInput, subject, body, accountId, files, noSig])
 
-  // 拖文件进窗口 = 添加附件
+  // 拖文件进窗口 = 添加附件（最小化停靠时不拦截，避免误塞进后台草稿）
   useEffect(() => {
     let un: (() => void) | undefined
     getCurrentWebview().onDragDropEvent((e) => {
+      if (useApp.getState().composeMin) return
       if (e.payload.type === 'enter' || e.payload.type === 'over') setDragging(true)
       else if (e.payload.type === 'leave') setDragging(false)
-      else if (e.payload.type === 'drop') { const paths: string[] = e.payload.paths; setDragging(false); setFiles((f) => [...f, ...paths.filter((p) => !f.includes(p))]) }
+      else if (e.payload.type === 'drop') {
+        const paths: string[] = e.payload.paths
+        setDragging(false)
+        setFiles((f) => {
+          const added = paths.filter((p) => !f.includes(p))
+          if (added.length) touch()
+          return added.length ? [...f, ...added] : f
+        })
+      }
     }).then((f) => { un = f })
     return () => un?.()
   }, [])
 
   useEffect(() => { setTimeout(() => (rc.to.length ? bodyRef.current : document.getElementById('c-to'))?.focus(), 50) }, [])
 
+  useEffect(() => {
+    composeSaver.fn = async (silent = false) => { await saveRef.current(silent); useApp.getState().refreshMeta() }
+    return () => { composeSaver.fn = null }
+  }, [])
+
+  // 不论点最小化按钮还是点击系统通知自动最小化，都清掉拖放遮罩并静默存草稿
+  useEffect(() => {
+    if (!s.composeMin) return
+    setDragging(false)
+    saveRef.current(true).then(() => useApp.getState().refreshMeta())
+  }, [s.composeMin])
+
+  const minimize = () => {
+    setDragging(false)
+    s.set({ composeMin: true })
+  }
+  const restore = () => {
+    s.set({ composeMin: false })
+    setTimeout(() => bodyRef.current?.focus(), 40)
+  }
+
   const close = async () => {
-    if (dirty.current && (body.trim() || subject.trim() || rc.to.length)) {
-      try { await api.saveDraft(draft()); s.toast(L('已存为草稿', 'Saved as draft')) } catch { /* */ }
+    if (closing.current) return
+    closing.current = true
+    try {
+      await saveRef.current(false)
+      s.set({ compose: null, composeMin: false })
+      s.refreshMeta()
+    } finally {
+      closing.current = false
     }
-    s.set({ compose: null })
-    s.refreshMeta()
   }
   // 格式按钮：在光标处插 Markdown 标记（发送时排版）。改完把光标放回去
   const edit = (next: string, a: number, b: number) => {
@@ -140,8 +224,11 @@ export default function Compose() {
   const closeRef = useRef(close)
   closeRef.current = close
   const discard = async () => {
-    if (draftId) await api.deleteDraft(draftId).catch(() => {})
-    s.set({ compose: null })
+    discarded.current = true
+    await saveChain.current.catch(() => {})
+    const id = draftIdRef.current ?? draftId
+    if (id) await api.deleteDraft(id).catch(() => {})
+    s.set({ compose: null, composeMin: false })
     s.refreshMeta()
   }
 
@@ -155,20 +242,25 @@ export default function Compose() {
     try { await doSend() } finally { sending.current = false }
   }
   const doSend = async () => {
-    const all = [...rc.to, ...rc.cc, ...rc.bcc]
-    if (!rc.to.length) { s.toast(L('请填写收件人', 'Add a recipient'), { kind: 'err' }); return }
+    const toList = mergePending(rc.to, rcInput.to)
+    const ccList = mergePending(rc.cc, rcInput.cc)
+    const bccList = mergePending(rc.bcc, rcInput.bcc)
+    const all = [...toList, ...ccList, ...bccList]
+    if (!toList.length) { s.toast(L('请填写收件人', 'Add a recipient'), { kind: 'err' }); return }
     const bad = all.find((a) => !validEmail(a.email))
     if (bad) { s.toast(L(`收件地址不对：${bad.email}`, `Invalid address: ${bad.email}`), { kind: 'err' }); return }
     if (placeholders.length && !await ask(L(`正文里还有 ${placeholders.length} 处没填的占位，比如 ${placeholders[0]}。确定发送吗？`, `The message still has ${placeholders.length} unfilled ${placeholders.length === 1 ? 'placeholder' : 'placeholders'}, such as ${placeholders[0]}. Send anyway?`))) return
     if (!subject.trim() && !await ask(L('没有主题，确定发送吗？', 'No subject. Send anyway?'))) return
+    // 等在途自动存草稿完成，拿到同一个 draftId 避免重复建草稿
+    await saveChain.current.catch(() => {})
     const d = draft()
     // 真正发出去的：纯文字版和排版好的 HTML 都是 正文 + 签名 + 引用的原邮件
     const out: DraftIn = { ...d, body: withSig + initial.quote, html: mailHtml(body, sig, initial.quote) }
     try { await api.precheckSend(out) } catch (e) { s.toast(errText(e), { kind: 'err', ttl: 8000 }); return }
     // 先存草稿：发送失败或撤销时内容不会丢
-    try { d.id = await api.saveDraft(d) } catch { /* */ }
+    try { d.id = await api.saveDraft(d); draftIdRef.current = d.id } catch { /* */ }
     out.id = d.id
-    s.set({ compose: null })
+    s.set({ compose: null, composeMin: false })
     const secs = s.settings?.undoSendSecs ?? 5
     let cancelled = false
     let left = secs
@@ -212,12 +304,33 @@ export default function Compose() {
   }
 
   useEffect(() => {
-    const h = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send() } }
+    const h = (e: KeyboardEvent) => {
+      if (s.composeMin) return
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send() }
+    }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
   })
 
   const title = c.mode === 'reply' || c.mode === 'replyAll' ? L(`回复 ${base?.fromName || base?.fromAddr || ''}`, `Reply to ${base?.fromName || base?.fromAddr || ''}`) : c.mode === 'forward' ? L('转发', 'Forward') : L('新邮件', 'New email')
+
+  if (s.composeMin) {
+    const label = subject.trim() || title
+    const toHint = rc.to.length ? rc.to.map((a) => a.name || a.email).join(L('、', ', ')) : L('草稿（可边看邮件边继续写）', 'Draft (browse mail while writing)')
+    return (
+      <div className={`compose-dock${s.update ? ' shifted' : ''}`} role="region" aria-label={L('最小化的写信草稿', 'Minimized draft')}>
+        <button type="button" className="cd-main" onClick={restore} title={L('点击恢复写信窗口', 'Click to restore compose window')}>
+          <Icon name="compose" size={15} />
+          <span className="cd-text">
+            <span className="cd-title truncate">{label}</span>
+            <span className="cd-sub truncate">{toHint}</span>
+          </span>
+        </button>
+        <button type="button" className="tb" aria-label={L('展开', 'Restore')} data-tip={L('继续写信', 'Resume writing')} data-tip-pos="up" onClick={restore}><Icon name="up" size={14} /></button>
+        <button type="button" className="tb" aria-label={L('关闭（自动存草稿）', 'Close (saves draft)')} data-tip={L('关闭并存草稿', 'Close and save draft')} data-tip-pos="up" onClick={close}><Icon name="x" size={14} /></button>
+      </div>
+    )
+  }
 
   return (
     <Sheet onClose={close} className="compose" label={title} pinned>
@@ -226,7 +339,14 @@ export default function Compose() {
         <span style={{ width: .5, height: 18, background: 'var(--line)', margin: '0 6px' }} />
         <button className="tb" aria-label={L('添加附件', 'Attach files')} data-tip={L('添加附件', 'Attach files')} onClick={async () => {
           const r = await pickFiles({ multiple: true, title: L('选择附件', 'Choose attachments') }).catch(() => null)
-          if (r) setFiles((f) => [...f, ...(Array.isArray(r) ? r : [r]).filter((p) => !f.includes(p))])
+          if (r) {
+            const picked = Array.isArray(r) ? r : [r]
+            setFiles((f) => {
+              const added = picked.filter((p) => !f.includes(p))
+              if (added.length) touch()
+              return added.length ? [...f, ...added] : f
+            })
+          }
         }}><Icon name="clip" /></button>
         <button className="tb" aria-label={L('舍弃草稿', 'Discard draft')} data-tip={L('舍弃草稿', 'Discard draft')} onClick={async () => { if (!body.trim() || await ask(L('舍弃这封草稿？', 'Discard this draft?'))) discard() }}><Icon name="trash" /></button>
         <div className="grow truncate" data-tauri-drag-region style={{ textAlign: 'center', fontSize: 13, fontWeight: 600 }}>{title}</div>
@@ -235,6 +355,7 @@ export default function Compose() {
         ) : (
           <button className="btn sm sq" style={{ background: 'transparent', boxShadow: 'none', color: 'var(--sec)' }} data-tip={L('改写、翻译、核对要点要先设置 AI', 'Set up AI to rewrite, translate and fact check')} onClick={() => s.toast(L('还没设置 AI', "AI isn't set up yet"), { action: { label: L('存草稿并去设置', 'Save draft and set up'), run: async () => { if (useApp.getState().compose?.key === c.key) await closeRef.current(); s.openAiSettings() } }, ttl: 6000 })}><Icon name="sparkle" size={15} />{L('AI 助手', 'AI assistant')}</button>
         )}
+        <button className="tb" aria-label={L('最小化到底部', 'Minimize to dock')} data-tip={L('最小化（边看邮件边写）', 'Minimize to browse mail')} onClick={minimize}><Icon name="minus" /></button>
         <button className="tb" aria-label={L('关闭（自动存草稿）', 'Close (saves draft)')} data-tip={L('关闭，自动存草稿', 'Close and save draft')} onClick={close}><Icon name="x" /></button>
       </div>
       <div className="c-main">
@@ -245,9 +366,9 @@ export default function Compose() {
               {s.accounts.map((a) => <option key={a.id} value={a.id}>{(a.label ? `${a.label} · ` : '') + a.email}</option>)}
             </select>
           </div>
-          <Recipients id="c-to" label={L('收件人', 'To')} list={rc.to} onChange={(v) => { setRc({ ...rc, to: v }); touch() }} extra={!showCc && <button className="btn link sm" onClick={() => setShowCc(true)}>{L('抄送 · 密送', 'Cc · Bcc')}</button>} />
-          {showCc && <Recipients label={L('抄送', 'Cc')} list={rc.cc} onChange={(v) => { setRc({ ...rc, cc: v }); touch() }} />}
-          {showCc && <Recipients label={L('密送', 'Bcc')} list={rc.bcc} onChange={(v) => { setRc({ ...rc, bcc: v }); touch() }} />}
+          <Recipients id="c-to" label={L('收件人', 'To')} list={rc.to} onChange={(v) => { setRc({ ...rc, to: v }); touch() }} query={rcInput.to} onQueryChange={(v) => { setRcInput((x) => ({ ...x, to: v })); touch() }} extra={!showCc && <button className="btn link sm" onClick={() => setShowCc(true)}>{L('抄送 · 密送', 'Cc · Bcc')}</button>} />
+          {showCc && <Recipients label={L('抄送', 'Cc')} list={rc.cc} onChange={(v) => { setRc({ ...rc, cc: v }); touch() }} query={rcInput.cc} onQueryChange={(v) => { setRcInput((x) => ({ ...x, cc: v })); touch() }} />}
+          {showCc && <Recipients label={L('密送', 'Bcc')} list={rc.bcc} onChange={(v) => { setRc({ ...rc, bcc: v }); touch() }} query={rcInput.bcc} onQueryChange={(v) => { setRcInput((x) => ({ ...x, bcc: v })); touch() }} />}
           <div className="c-field"><span className="k">{L('主题', 'Subject')}</span><input value={subject} onChange={(e) => { setSubject(e.target.value); touch() }} aria-label={L('主题', 'Subject')} style={{ fontWeight: 500 }} /></div>
           <div className="row" style={{ padding: '10px 24px 0', gap: 10 }}>
             <Seg small value={mode} onChange={setMode} options={[['edit', L('编辑', 'Edit')], ['preview', L('预览', 'Preview')]]} />
@@ -292,7 +413,7 @@ export default function Compose() {
                 <span key={f} className="att sq" style={{ cursor: 'default' }}>
                   <span className="ext">{(name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()}</span>
                   <span className="truncate" style={{ maxWidth: 200 }}>{name}</span>
-                  <button className="tb" style={{ width: 20, height: 20 }} aria-label={L(`移除 ${name}`, `Remove ${name}`)} onClick={() => setFiles(files.filter((x) => x !== f))}><Icon name="x" size={12} /></button>
+                  <button className="tb" style={{ width: 20, height: 20 }} aria-label={L(`移除 ${name}`, `Remove ${name}`)} onClick={() => { setFiles(files.filter((x) => x !== f)); touch() }}><Icon name="x" size={12} /></button>
                 </span>
               )
             })}
@@ -356,8 +477,9 @@ export default function Compose() {
 /** 翻译目标语言：传给 AI 的是中文名，菜单按界面语言显示 */
 const TRANSLATE_TO: [string, string][] = [['英文', 'English'], ['中文', 'Chinese'], ['意大利语', 'Italian'], ['德语', 'German'], ['法语', 'French'], ['西班牙语', 'Spanish'], ['日语', 'Japanese'], ['韩语', 'Korean'], ['俄语', 'Russian'], ['阿拉伯语', 'Arabic']]
 
-function Recipients({ id, label, list, onChange, extra }: { id?: string; label: string; list: Addr[]; onChange: (v: Addr[]) => void; extra?: React.ReactNode }) {
-  const [q, setQ] = useState('')
+function Recipients({ id, label, list, onChange, query, onQueryChange, extra }: { id?: string; label: string; list: Addr[]; onChange: (v: Addr[]) => void; query: string; onQueryChange: (v: string) => void; extra?: React.ReactNode }) {
+  const q = query
+  const setQ = onQueryChange
   const [sug, setSug] = useState<Addr[]>([])
   const [hi, setHi] = useState(0)
   useEffect(() => {

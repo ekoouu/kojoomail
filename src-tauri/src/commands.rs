@@ -346,6 +346,18 @@ pub struct ListQuery {
     /// 「未读」页签里正在看的那封：只要还属于当前视图，即使已读也先留在列表里（#20）
     #[serde(default)]
     keep_id: Option<i64>,
+    /// 搜索筛选：只看有附件的
+    #[serde(default)]
+    has_att: Option<bool>,
+    /// 搜索筛选：最近 N 天（7 / 30 / 365）
+    #[serde(default)]
+    days: Option<i64>,
+    /// 搜索筛选：只看未读
+    #[serde(default)]
+    only_unread: Option<bool>,
+    /// 远程搜索命中的本地邮件 id（正文尚未下载时也能出现在当前搜索结果里，最多 200 个）
+    #[serde(default)]
+    include_ids: Vec<i64>,
     offset: i64,
     limit: i64,
 }
@@ -517,7 +529,7 @@ pub struct CatCount {
 #[tauri::command]
 pub async fn category_counts(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<Vec<CatCount>> {
     let local_all = bulk_local_all(&ctx);
-    let q = ListQuery { filter: None, search: None, ..q };
+    let q = ListQuery { filter: None, search: None, has_att: None, days: None, only_unread: None, include_ids: vec![], ..q };
     let (base, args) = list_base(&q);
     let st = ctx.store.lock().unwrap();
     backfill_bulk(&st, local_all)?;
@@ -535,6 +547,18 @@ pub async fn category_counts(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<Vec<
     Ok(v)
 }
 
+/// LIKE 通配符转义（配合 ESCAPE '\'），防止 % / _ / \ 被当成通配符
+pub(crate) fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// 列表的 FROM … WHERE …（和参数）
 fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
     let mut wh: Vec<String> = vec!["m.moving = 0".into()];
@@ -543,19 +567,46 @@ fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
     let search = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let Some(s) = search {
         wh.push("f.role NOT IN ('trash')".into());
-        let toks: Vec<String> = s.split_whitespace().map(|x| x.replace('"', "")).filter(|x| !x.is_empty()).collect();
-        if !toks.is_empty() && toks.iter().all(|t| t.chars().count() >= 3) {
-            let m = toks.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" AND ");
-            wh.push("m.id IN (SELECT rowid FROM msg_fts WHERE msg_fts MATCH ?)".into());
-            args.push(m.into());
-        } else {
-            for tk in toks {
-                wh.push("(m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.snippet LIKE ?)".into());
-                let p = format!("%{tk}%");
-                for _ in 0..4 {
+        let toks: Vec<String> = s
+            .split_whitespace()
+            .map(|x| x.chars().filter(|&c| c != '"' && !c.is_control()).collect::<String>())
+            .filter(|x| !x.is_empty())
+            .take(12)
+            .collect();
+        let mut tok_wh: Vec<String> = Vec::with_capacity(toks.len());
+        for tk in &toks {
+            let p = format!("%{}%", escape_like(tk));
+            if tk.chars().count() >= 3 {
+                // >=3 字符走 FTS5 三元组索引，并补充匹配附件文件名（只看 $.name，不误命中 JSON 键名）
+                tok_wh.push(
+                    "(m.id IN (SELECT rowid FROM msg_fts WHERE msg_fts MATCH ?) OR (m.att_json != '[]' AND m.att_json != '' AND EXISTS (SELECT 1 FROM json_each(m.att_json) WHERE json_extract(value, '$.name') LIKE ? ESCAPE '\\')))"
+                        .into(),
+                );
+                args.push(format!("\"{tk}\"").into());
+                args.push(p.into());
+            } else {
+                // 1–2 字中文/短词：FTS5 trigram 无法命中，改搜标题、联系人、摘要、已下载正文与附件文件名
+                tok_wh.push(
+                    "(m.subject LIKE ? ESCAPE '\\' OR m.from_name LIKE ? ESCAPE '\\' OR m.from_addr LIKE ? ESCAPE '\\' OR m.snippet LIKE ? ESCAPE '\\' OR (m.has_body = 1 AND m.body_text LIKE ? ESCAPE '\\') OR (m.att_json != '[]' AND m.att_json != '' AND EXISTS (SELECT 1 FROM json_each(m.att_json) WHERE json_extract(value, '$.name') LIKE ? ESCAPE '\\')))"
+                        .into(),
+                );
+                for _ in 0..6 {
                     args.push(p.clone().into());
                 }
             }
+        }
+        let inc: Vec<i64> = q.include_ids.iter().copied().filter(|&id| id > 0).take(200).collect();
+        if !tok_wh.is_empty() {
+            let expr = tok_wh.join(" AND ");
+            if !inc.is_empty() {
+                wh.push(format!("(({expr}) OR m.id IN (SELECT value FROM json_each(?)))"));
+                args.push(serde_json::to_string(&inc).unwrap_or_else(|_| "[]".into()).into());
+            } else {
+                wh.push(expr);
+            }
+        } else {
+            // 纯引号或控制字符：返回空结果，避免退化成列出全库邮件
+            wh.push("0 = 1".into());
         }
     } else {
         match q.view.as_str() {
@@ -575,6 +626,16 @@ fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
     if let Some(a) = q.account_id {
         wh.push("m.account_id = ?".into());
         args.push(a.into());
+    }
+    if q.has_att == Some(true) {
+        wh.push("m.has_att = 1".into());
+    }
+    if q.only_unread == Some(true) {
+        wh.push("m.seen = 0".into());
+    }
+    if let Some(d) = q.days.filter(|&d| d > 0) {
+        wh.push("m.date >= ?".into());
+        args.push(t.saturating_sub(d.saturating_mul(86400)).into());
     }
     match q.filter.as_deref() {
         Some("unread") => {
@@ -645,6 +706,106 @@ pub async fn mark_view_read(ctx: State<'_, Arc<Ctx>>, q: ListQuery, dry: Option<
         mark_inner(&ctx, &ids, Some(true), None)?;
     }
     Ok(ids)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSearchOut {
+    fetched: usize,
+    ids: Vec<i64>,
+    searched: usize,
+    failed: usize,
+    error: String,
+}
+
+/// 在 IMAP 服务器上按关键词搜索（每个账号最多拉回 40 封本机缺的邮件头），并发执行，30 秒超时
+#[tauri::command]
+pub async fn search_server(
+    ctx: State<'_, Arc<Ctx>>,
+    query: String,
+    account_id: Option<i64>,
+    folder_id: Option<i64>,
+    role: Option<String>,
+) -> Res<ServerSearchOut> {
+    if mailbox::build_search_tokens(&query).is_empty() {
+        return Ok(ServerSearchOut { fetched: 0, ids: vec![], searched: 0, failed: 0, error: String::new() });
+    }
+    let targets: Vec<(i64, Option<i64>)> = {
+        let st = ctx.store.lock().unwrap();
+        let accs: Vec<i64> = if let Some(aid) = account_id {
+            vec![aid]
+        } else {
+            let mut q = st.conn.prepare("SELECT id FROM accounts ORDER BY sort, id").map_err(e)?;
+            let v = q.query_map([], |r| r.get(0)).map_err(e)?.filter_map(|x| x.ok()).collect();
+            v
+        };
+        accs.into_iter()
+            .map(|aid| {
+                let fid = folder_id
+                    .and_then(|f| {
+                        st.conn
+                            .query_row("SELECT id FROM folders WHERE id=? AND account_id=? AND role NOT IN ('trash','drafts')", params![f, aid], |r| r.get(0))
+                            .ok()
+                    })
+                    .or_else(|| {
+                        role.as_deref()
+                            .filter(|r| *r == "sent")
+                            .and_then(|r| st.conn.query_row("SELECT id FROM folders WHERE account_id=? AND role=?", params![aid, r], |row| row.get(0)).ok())
+                    });
+                (aid, fid)
+            })
+            .collect()
+    };
+    let mut rxs = vec![];
+    {
+        let workers = ctx.workers.lock().unwrap();
+        for (aid, fid) in targets {
+            if let Some(w) = workers.get(&aid) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                w.send(Op::Search { folder_id: fid, query: query.clone(), reply: tx });
+                rxs.push(rx);
+            }
+        }
+    }
+    if rxs.is_empty() {
+        return Err(crate::i18n::t("没有正在运行的邮箱账号", "No running mail accounts").into());
+    }
+    let searched = rxs.len();
+    let results = futures::future::join_all(rxs.into_iter().map(|rx| async move {
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(crate::i18n::t("账号正在重连，请稍后再试", "Account is reconnecting. Try again in a moment.").into()),
+            Err(_) => Err(crate::i18n::t("服务器搜索超时（30 秒）", "Server search timed out (30s)").into()),
+        }
+    }))
+    .await;
+    let mut fetched = 0usize;
+    let mut failed = 0usize;
+    let mut first_err = String::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut ids = vec![];
+    for r in results {
+        match r {
+            Ok((n, list)) => {
+                fetched += n;
+                for id in list {
+                    if seen_ids.insert(id) && ids.len() < 200 {
+                        ids.push(id);
+                    }
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                if first_err.is_empty() {
+                    first_err = err;
+                }
+            }
+        }
+    }
+    if failed == searched && !first_err.is_empty() {
+        return Err(first_err);
+    }
+    Ok(ServerSearchOut { fetched, ids, searched, failed, error: first_err })
 }
 
 // ---------------- 读信 ----------------
@@ -1248,7 +1409,8 @@ fn applog_result<T>(what: &str, r: &Res<T>) {
 }
 
 async fn test_account_inner(input: AccountIn) -> Res<()> {
-    let auth = Auth::Password(input.password.clone());
+    let pw = if input.provider == "gmail" { input.password.split_whitespace().collect::<String>() } else { input.password.clone() };
+    let auth = Auth::Password(pw);
     test_inner(&input, auth, None).await.map(|_| ())
 }
 
@@ -1343,6 +1505,12 @@ async fn add_account_inner(ctx: State<'_, Arc<Ctx>>, input: AccountIn) -> Res<i6
         }
     }
     input.email = email.clone();
+    if grant.is_none() && input.provider == "gmail" {
+        input.password = input.password.split_whitespace().collect::<String>();
+        if input.password.is_empty() {
+            return Err(crate::i18n::t("请填写应用专用密码", "Enter the app password").into());
+        }
+    }
     let auth = match &grant {
         Some(g) => Auth::Bearer(g.access.clone()),
         None => Auth::Password(input.password.clone()),
@@ -1400,9 +1568,21 @@ pub struct AccountPatch {
 #[tauri::command]
 pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPatch) -> Res<()> {
     if let Some(p) = patch.password.as_deref().filter(|p| !p.is_empty()) {
-        let auth: String = ctx.store.lock().unwrap().conn.query_row("SELECT auth FROM accounts WHERE id=?", [id], |r| r.get(0)).map_err(e)?;
-        if auth == "oauth" {
+        let (auth, provider): (String, String) = ctx
+            .store
+            .lock()
+            .unwrap()
+            .conn
+            .query_row("SELECT auth, provider FROM accounts WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(e)?;
+        // Outlook 个人版微软已禁用密码登录，只能走 OAuth；Gmail 允许老用户从 OAuth 无损切到应用专用密码（不丢本地数据）
+        if auth == "oauth" && provider != "gmail" {
             return Err(crate::i18n::t("这个账号是一键登录的，请用「重新登录」", "This account uses one-click sign-in. Use \"Sign in again\" instead.").into());
+        }
+        // Google 展示的应用专用密码带空格（如 abcd efgh ijkl mnop），自动去掉方便直接粘贴
+        let clean = if provider == "gmail" { p.split_whitespace().collect::<String>() } else { p.to_string() };
+        if clean.is_empty() {
+            return Err(crate::i18n::t("新的密码或授权码不能为空", "The new password or app password can't be empty").into());
         }
         // 先验证新密码能登录，再保存
         let (host, port, user): (String, u16, String) = ctx
@@ -1412,13 +1592,17 @@ pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPat
             .conn
             .query_row("SELECT imap_host, imap_port, username FROM accounts WHERE id=?", [id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u16, r.get(2)?)))
             .map_err(e)?;
-        match mailbox::connect(&host, port, &user, &Auth::Password(p.to_string())).await {
+        match mailbox::connect(&host, port, &user, &Auth::Password(clean.clone())).await {
             Ok(mut s) => {
                 let _ = s.logout().await;
             }
             Err(x) => return Err(if x.auth { crate::i18n::t("新的密码或授权码还是不对", "The new password or app password still doesn't work").into() } else { tr!("连不上服务器：{}", "Can't reach the server: {}", x.msg) }),
         }
-        secret::set(&secret::account_key(id), p).map_err(e)?;
+        secret::set(&secret::account_key(id), &clean).map_err(e)?;
+        if auth == "oauth" {
+            ctx.store.lock().unwrap().conn.execute("UPDATE accounts SET auth='password' WHERE id=?", [id]).map_err(e)?;
+            oauth::forget(id);
+        }
         secret::bump_cred(id);
         if let Some(w) = ctx.workers.lock().unwrap().get(&id) {
             w.retry();
@@ -1812,6 +1996,336 @@ pub async fn contacts(ctx: State<'_, Arc<Ctx>>, q: String) -> Res<Vec<Addr>> {
 }
 
 // ---------------- 附件、链接 ----------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttPreview {
+    name: String,
+    mime: String,
+    data_url: String,
+}
+
+/// 只允许位图图片内嵌预览（绝不放行 SVG/HTML/XML，防 XSS）
+fn raster_image_mime(name: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(name).extension()?.to_string_lossy().to_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn is_win_reserved(stem: &str) -> bool {
+    let u = stem.trim_end_matches(['.', ' ']).to_ascii_uppercase();
+    matches!(
+        u.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn sanitize_att_name(name: &str, fallback_idx: usize) -> String {
+    let safe: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    let mut safe = safe.trim().trim_matches('.').trim().to_string();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        return format!("attachment-{fallback_idx}");
+    }
+    let p = std::path::Path::new(&safe);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = p.extension().map(|s| format!(".{}", truncate_utf8(&s.to_string_lossy(), 24))).unwrap_or_default();
+    let mut stem = if stem.is_empty() { format!("attachment-{fallback_idx}") } else { stem };
+    if is_win_reserved(&stem) {
+        stem = format!("_{stem}");
+    }
+    let max_stem = 180usize.saturating_sub(ext.len()).max(16);
+    if stem.len() > max_stem {
+        stem = truncate_utf8(&stem, max_stem).trim_end_matches(['.', ' ']).to_string();
+        if stem.is_empty() {
+            stem = format!("attachment-{fallback_idx}");
+        }
+    }
+    safe = format!("{stem}{ext}");
+    safe
+}
+
+/// 附件图片灯箱预览：仅支持常见位图格式，上限 20 MiB
+#[tauri::command]
+pub async fn preview_attachment(ctx: State<'_, Arc<Ctx>>, msg_id: i64, idx: usize) -> Res<AttPreview> {
+    use base64::Engine;
+    const MAX_PREVIEW: usize = 20 * 1024 * 1024;
+    let path = ctx.store.lock().unwrap().eml_path(msg_id);
+    tokio::task::spawn_blocking(move || {
+        let raw = std::fs::read(&path).map_err(|_| crate::i18n::t("邮件原文还没下载", "The original email hasn't been downloaded yet").to_string())?;
+        let (name, data) = mime::attachment_bytes(&raw, idx).ok_or_else(|| crate::i18n::t("找不到这个附件", "Attachment not found").to_string())?;
+        let mime = raster_image_mime(&name).ok_or_else(|| crate::i18n::t("该格式不支持内嵌预览", "This file type can't be previewed here").to_string())?;
+        if data.len() > MAX_PREVIEW {
+            return Err(crate::i18n::t("图片超过 20 MB，请直接用默认程序打开或保存查看", "Image is larger than 20 MB. Open it with the default app or save it instead.").into());
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+        Ok(AttPreview { name, mime: mime.into(), data_url: format!("data:{mime};base64,{b64}") })
+    })
+    .await
+    .map_err(e)?
+}
+
+/// 一键保存多个附件到用户选择的文件夹（重名自动加 (2)，打上「来自网络」标记）
+#[tauri::command]
+pub async fn save_all_attachments(ctx: State<'_, Arc<Ctx>>, msg_id: i64, dir: String, idxs: Vec<usize>) -> Res<usize> {
+    let dir_path = std::path::PathBuf::from(dir.trim());
+    if !dir_path.is_dir() {
+        return Err(crate::i18n::t("保存文件夹不存在", "Destination folder doesn't exist").into());
+    }
+    let path = ctx.store.lock().unwrap().eml_path(msg_id);
+    let mut uniq = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for i in idxs {
+        if seen.insert(i) {
+            uniq.push(i);
+        }
+    }
+    if uniq.is_empty() {
+        return Ok(0);
+    }
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let raw = std::fs::read(&path).map_err(|_| crate::i18n::t("邮件原文还没下载", "The original email hasn't been downloaded yet").to_string())?;
+        let mut saved = 0usize;
+        for idx in uniq {
+            let Some((name, data)) = mime::attachment_bytes(&raw, idx) else { continue };
+            let safe = sanitize_att_name(&name, idx);
+            let p = std::path::Path::new(&safe);
+            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let ext = p.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+            let mut target = dir_path.join(&safe);
+            let mut file = None;
+            for n in 1..=10_000usize {
+                if n > 1 {
+                    target = dir_path.join(format!("{stem} ({n}){ext}"));
+                }
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+                    Ok(f) => {
+                        file = Some(f);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(e(err)),
+                }
+            }
+            let mut f = file.ok_or_else(|| tr!("同名文件太多，无法保存「{safe}」", "Too many files with the same name to save \"{safe}\""))?;
+            f.write_all(&data).map_err(e)?;
+            drop(f);
+            mark_from_internet(&target);
+            saved += 1;
+        }
+        if saved > 0 {
+            let _ = crate::os::open_path(&dir_path);
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(e)?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportEmlOut {
+    imported: usize,
+    failed: usize,
+    truncated: bool,
+    failed_paths: Vec<String>,
+    errors: Vec<String>,
+}
+
+fn collect_eml_paths(inputs: &[String], max_files: usize) -> (Vec<std::path::PathBuf>, bool) {
+    fn walk(p: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>, seen: &mut std::collections::HashSet<std::path::PathBuf>, max_files: usize, truncated: &mut bool) {
+        if *truncated || depth > 8 {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(p) else { return };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_file() {
+            let is_eml = p.extension().is_some_and(|x| x.to_string_lossy().eq_ignore_ascii_case("eml"));
+            if is_eml && !seen.contains(p) {
+                if out.len() >= max_files {
+                    *truncated = true;
+                    return;
+                }
+                seen.insert(p.to_path_buf());
+                out.push(p.to_path_buf());
+            }
+        } else if meta.is_dir() {
+            let Ok(rd) = std::fs::read_dir(p) else { return };
+            let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for child in entries {
+                if *truncated {
+                    break;
+                }
+                walk(&child, depth + 1, out, seen, max_files, truncated);
+            }
+        }
+    }
+    let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut truncated = false;
+    for s in inputs {
+        let t = s.trim();
+        if !t.is_empty() {
+            walk(std::path::Path::new(t), 0, &mut out, &mut seen, max_files, &mut truncated);
+        }
+    }
+    (out, truncated)
+}
+
+/// 纯 LF 换行的 Unix .eml 转为 RFC 5322 CRLF（已含 CRLF 的原样保留）
+fn normalize_eml_crlf(raw: Vec<u8>) -> Vec<u8> {
+    if raw.windows(2).any(|w| w == b"\r\n") || !raw.contains(&b'\n') {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len() + raw.iter().filter(|&&b| b == b'\n').count());
+    for b in raw {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// 把本机 .eml 文件（或文件夹里的 .eml）通过 IMAP APPEND 导入到指定账号的文件夹（#17），导入后静默同步该文件夹（不触发邮件规则）
+#[tauri::command]
+pub async fn import_eml(
+    ctx: State<'_, Arc<Ctx>>,
+    account_id: i64,
+    folder_id: i64,
+    paths: Vec<String>,
+    mark_read: Option<bool>,
+) -> Res<ImportEmlOut> {
+    const MAX_FILES: usize = 500;
+    const MAX_SIZE: u64 = 50 * 1024 * 1024;
+    let (folder_path, role): (String, String) = ctx
+        .store
+        .lock()
+        .unwrap()
+        .conn
+        .query_row("SELECT path, role FROM folders WHERE id=? AND account_id=?", params![folder_id, account_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|_| crate::i18n::t("找不到目标文件夹", "Target folder not found").to_string())?;
+    if role == "drafts" {
+        return Err(crate::i18n::t("不能直接导入到草稿箱，请选择收件箱或其他文件夹", "Can't import into Drafts. Choose Inbox or another folder.").into());
+    }
+    if !ctx.workers.lock().unwrap().contains_key(&account_id) {
+        return Err(crate::i18n::t("这个账号没有在运行", "This account isn't running").into());
+    }
+    let (files, truncated) = tokio::task::spawn_blocking(move || collect_eml_paths(&paths, MAX_FILES)).await.map_err(e)?;
+    if files.is_empty() {
+        return Err(crate::i18n::t("没有找到可导入的 .eml 文件", "No .eml files found to import").into());
+    }
+    let seen = mark_read.unwrap_or(true);
+    let mut imported = 0usize;
+    let mut failed = 0usize;
+    let mut failed_paths: Vec<String> = vec![];
+    let mut errors: Vec<String> = vec![];
+    let push_err = |errors: &mut Vec<String>, label: &str, msg: String| {
+        if errors.len() < 10 {
+            errors.push(format!("{label}: {msg}"));
+        }
+    };
+    let mut iter = files.into_iter();
+    while let Some(f) = iter.next() {
+        let full_path = f.to_string_lossy().into_owned();
+        let label = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| full_path.clone());
+        let read_res = tokio::task::spawn_blocking(move || -> Res<Vec<u8>> {
+            use std::io::Read;
+            let meta = std::fs::symlink_metadata(&f).map_err(e)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(crate::i18n::t("跳过非常规文件或符号链接", "Skipped symlink or non-regular file").into());
+            }
+            if meta.len() == 0 {
+                return Err(crate::i18n::t("文件为空", "Empty file").into());
+            }
+            if meta.len() > MAX_SIZE {
+                return Err(crate::i18n::t("文件超过 50 MB 上限", "File exceeds the 50 MB limit").into());
+            }
+            let mut fh = std::fs::File::open(&f).map_err(e)?;
+            let mut buf = Vec::with_capacity(meta.len().min(MAX_SIZE) as usize);
+            fh.by_ref().take(MAX_SIZE + 1).read_to_end(&mut buf).map_err(e)?;
+            if buf.is_empty() {
+                return Err(crate::i18n::t("文件为空", "Empty file").into());
+            }
+            if buf.len() as u64 > MAX_SIZE {
+                return Err(crate::i18n::t("文件超过 50 MB 上限", "File exceeds the 50 MB limit").into());
+            }
+            Ok(normalize_eml_crlf(buf))
+        })
+        .await
+        .map_err(e)?;
+        let raw = match read_res {
+            Ok(b) => b,
+            Err(err) => {
+                failed += 1;
+                failed_paths.push(full_path);
+                push_err(&mut errors, &label, err);
+                continue;
+            }
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let workers = ctx.workers.lock().unwrap();
+            let Some(w) = workers.get(&account_id) else {
+                failed += 1;
+                failed_paths.push(full_path);
+                for rest in iter {
+                    failed += 1;
+                    failed_paths.push(rest.to_string_lossy().into_owned());
+                }
+                push_err(&mut errors, &label, crate::i18n::t("账号已停止运行，其余文件未导入", "Account stopped; remaining files skipped").into());
+                break;
+            };
+            w.send(Op::AppendPath { path: folder_path.clone(), raw, seen, reply: tx });
+        }
+        match tokio::time::timeout(Duration::from_secs(60), rx).await {
+            Ok(Ok(Ok(()))) => imported += 1,
+            Ok(Ok(Err(err))) => {
+                failed += 1;
+                failed_paths.push(full_path);
+                push_err(&mut errors, &label, err);
+            }
+            Ok(Err(_)) => {
+                failed += 1;
+                failed_paths.push(full_path);
+                push_err(&mut errors, &label, crate::i18n::t("账号正在重连，导入中断", "Account reconnecting; import interrupted").into());
+            }
+            Err(_) => {
+                failed += 1;
+                failed_paths.push(full_path);
+                push_err(&mut errors, &label, crate::i18n::t("上传超时（60 秒）", "Upload timed out (60s)").into());
+            }
+        }
+    }
+    if imported > 0 {
+        worker_send(&ctx, account_id, Op::SyncFolderQuiet { folder_id });
+    }
+    Ok(ImportEmlOut { imported, failed, truncated, failed_paths, errors })
+}
 
 #[tauri::command]
 pub async fn save_attachment(ctx: State<'_, Arc<Ctx>>, msg_id: i64, idx: usize) -> Res<String> {
@@ -2661,4 +3175,119 @@ pub async fn show_main(app: tauri::AppHandle, boot: Option<bool>) -> Res<()> {
     }
     crate::show_main(&app);
     Ok(())
+}
+
+#[cfg(test)]
+mod search_att_tests {
+    use super::*;
+
+    fn empty_q(search: &str) -> ListQuery {
+        ListQuery {
+            view: "all".into(),
+            account_id: None,
+            folder_id: None,
+            filter: None,
+            search: Some(search.into()),
+            max_id: None,
+            threads: None,
+            keep_id: None,
+            has_att: None,
+            days: None,
+            only_unread: None,
+            include_ids: vec![],
+            offset: 0,
+            limit: 50,
+        }
+    }
+
+    #[test]
+    fn like_escape_and_raster_whitelist() {
+        assert_eq!(escape_like(r"100%_a\b"), r"100\%\_a\\b");
+        assert_eq!(raster_image_mime("photo.JPG"), Some("image/jpeg"));
+        assert_eq!(raster_image_mime("a.webp"), Some("image/webp"));
+        assert_eq!(raster_image_mime("xss.svg"), None);
+        assert_eq!(raster_image_mime("page.html"), None);
+        assert_eq!(sanitize_att_name("../a:b?.pdf", 0), "_a_b_.pdf");
+        assert_eq!(sanitize_att_name("...", 3), "attachment-3");
+        assert_eq!(sanitize_att_name("NUL.png", 1), "_NUL.png");
+        assert_eq!(sanitize_att_name("con", 2), "_con");
+        let long_name = format!("{}.pdf", "测".repeat(100));
+        let clean_long = sanitize_att_name(&long_name, 4);
+        assert!(clean_long.len() <= 180 && clean_long.ends_with(".pdf"));
+        assert_eq!(
+            mailbox::build_search_tokens("hello \"world\"\r\nBAD \\test a b c d"),
+            vec!["hello", "world", "BAD", "test", "a", "b"]
+        );
+        assert_eq!(mailbox::build_search_tokens(&"x".repeat(120))[0].len(), 64);
+        assert_eq!(normalize_eml_crlf(b"From: a\n\nhi\n".to_vec()), b"From: a\r\n\r\nhi\r\n");
+        assert_eq!(normalize_eml_crlf(b"From: a\r\n\r\nhi\r\n".to_vec()), b"From: a\r\n\r\nhi\r\n");
+    }
+
+    #[test]
+    fn list_base_short_word_body_att_and_filters() {
+        let dir = std::env::temp_dir().join(format!("kjm-search-test-{}", now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::Store::open(&dir).unwrap();
+        let t = now();
+        st.conn
+            .execute(
+                "INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(1,'a@example.com','a','imap',993,'smtp',465,?)",
+                [t],
+            )
+            .unwrap();
+        st.conn.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(1,1,'INBOX','INBOX','inbox')", []).unwrap();
+        // #1: 2字中文仅在已下载正文中，无附件，已读，10 天前
+        st.conn
+            .execute(
+                "INSERT INTO messages(id,account_id,folder_id,uid,subject,date,seen,has_att,has_body,body_text,att_json) VALUES(1,1,1,1,'普通标题',?,1,0,1,'这里有合同条款','[]')",
+                [t - 10 * 86400],
+            )
+            .unwrap();
+        // #2: 关键词仅在附件名里，未读，2 天前
+        st.conn
+            .execute(
+                "INSERT INTO messages(id,account_id,folder_id,uid,subject,date,seen,has_att,has_body,body_text,att_json) VALUES(2,1,1,2,'请查收',?,0,1,1,'正文无关键词','[{\"idx\":0,\"name\":\"2026_报销单_invoice.pdf\",\"size\":10,\"mime\":\"application/pdf\",\"inline\":false}]')",
+                [t - 2 * 86400],
+            )
+            .unwrap();
+        // #3: 无正文、标题不含词，但模拟远程搜索命中 id
+        st.conn
+            .execute(
+                "INSERT INTO messages(id,account_id,folder_id,uid,subject,date,seen,has_att,has_body,body_text,att_json) VALUES(3,1,1,3,'旧邮件',?,0,0,0,'','[]')",
+                [t - 400 * 86400],
+            )
+            .unwrap();
+        let run = |q: &ListQuery| -> Vec<i64> {
+            let (base, args) = list_base(q);
+            let mut stmt = st.conn.prepare(&format!("SELECT m.id {base} ORDER BY m.id")).unwrap();
+            stmt.query_map(params_from_iter(args.iter()), |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        assert_eq!(run(&empty_q("合同")), vec![1]);
+        assert_eq!(run(&empty_q("报销")), vec![2]);
+        assert_eq!(run(&empty_q("invoice")), vec![2]);
+        // 不能误命中 att_json 里的键名 "inline"
+        assert_eq!(run(&empty_q("inline")), Vec::<i64>::new());
+        // 通配符 _ 不应匹配任意字符
+        assert_eq!(run(&empty_q("2026_报销")), vec![2]);
+        assert_eq!(run(&empty_q("2026%报销")), Vec::<i64>::new());
+        // 混合长短词 AND
+        assert_eq!(run(&empty_q("报销 invoice")), vec![2]);
+        // 筛选胶囊：有附件 / 未读 / 7天内
+        let mut q = empty_q("合同");
+        q.has_att = Some(true);
+        assert_eq!(run(&q), Vec::<i64>::new());
+        let mut q = empty_q("报销");
+        q.has_att = Some(true);
+        q.only_unread = Some(true);
+        q.days = Some(7);
+        assert_eq!(run(&q), vec![2]);
+        // 纯引号/控制字符不能退化成列出全库邮件
+        assert_eq!(run(&empty_q("\"\"")), Vec::<i64>::new());
+        // 远程搜索 include_ids
+        let mut q = empty_q("合同");
+        q.include_ids = vec![3];
+        assert_eq!(run(&q), vec![1, 3]);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

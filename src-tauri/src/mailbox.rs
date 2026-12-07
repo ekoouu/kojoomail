@@ -45,7 +45,13 @@ pub enum Op {
     FolderRename { path: String, name: String, reply: oneshot::Sender<Result<(), String>> },
     FolderDelete { path: String, reply: oneshot::Sender<Result<(), String>> },
     Append { role: &'static str, raw: Vec<u8> },
+    /// 把本机 .eml 导入到指定路径的文件夹（不自动重试，避免重复写入）
+    AppendPath { path: String, raw: Vec<u8>, seen: bool, reply: oneshot::Sender<Result<(), String>> },
+    /// 在服务器上按关键词搜索（拉回最多 40 封本机缺的邮件头，不发提醒、不跑规则、不进 AI）
+    Search { folder_id: Option<i64>, query: String, reply: oneshot::Sender<Result<(usize, Vec<i64>), String>> },
     SyncFolder { folder_id: i64 },
+    /// 导入 .eml 后的同步：不弹提醒、不跑邮件规则（规则只对新到的邮件生效）
+    SyncFolderQuiet { folder_id: i64 },
     SyncAll,
     /// 账号的「历史邮件」范围改了，叫同步任务去补旧邮件
     History,
@@ -62,7 +68,9 @@ impl Op {
             Op::Empty { path } => Op::Empty { path: path.clone() },
             Op::FolderCreate { .. } | Op::FolderRename { .. } | Op::FolderDelete { .. } => return None,
             Op::Append { role, raw } => Op::Append { role, raw: raw.clone() },
+            Op::AppendPath { .. } | Op::Search { .. } => return None,
             Op::SyncFolder { folder_id } => Op::SyncFolder { folder_id: *folder_id },
+            Op::SyncFolderQuiet { folder_id } => Op::SyncFolderQuiet { folder_id: *folder_id },
             Op::SyncAll => Op::SyncAll,
             Op::History => Op::History,
         })
@@ -156,7 +164,10 @@ fn park_ops(rx: &mut mpsc::UnboundedReceiver<Op>, backlog: &mut Backlog, why: &s
             Op::Body { reply, .. } => {
                 let _ = reply.send(Err(why.to_string()));
             }
-            Op::FolderCreate { reply, .. } | Op::FolderRename { reply, .. } | Op::FolderDelete { reply, .. } => {
+            Op::FolderCreate { reply, .. } | Op::FolderRename { reply, .. } | Op::FolderDelete { reply, .. } | Op::AppendPath { reply, .. } => {
+                let _ = reply.send(Err(why.to_string()));
+            }
+            Op::Search { reply, .. } => {
                 let _ = reply.send(Err(why.to_string()));
             }
             op => {
@@ -906,20 +917,35 @@ impl SessionWorker {
             if self.selected != f.path {
                 self.select(&f.path).await?;
             }
-            let fetches: Vec<async_imap::types::Fetch> = self.sess().uid_fetch(format!("{}:{}", local_min, local_max), "(UID FLAGS)").await?.try_collect().await?;
+            let local_uids: Vec<u32> = {
+                let st = self.ctx.store.lock().unwrap();
+                let mut q = st.conn.prepare("SELECT uid FROM messages WHERE folder_id=? AND uid BETWEEN ? AND ? ORDER BY uid")?;
+                let v = q.query_map(params![f.id, local_min, local_max], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+                v
+            };
+            // 远程搜索拉回极旧单封 UID 时，local_min:local_max 可能跨越大片未同步区间；改按实际本地 UID 集合分批查，避免全历史 FLAGS 风暴
+            let span = local_max.saturating_sub(local_min);
+            let sets: Vec<String> = if span > (local_uids.len() as i64).saturating_mul(4).saturating_add(200) {
+                uid_sets(&local_uids)
+            } else {
+                vec![format!("{local_min}:{local_max}")]
+            };
             let mut server: HashMap<u32, (bool, bool, bool)> = HashMap::new();
-            for ft in &fetches {
-                let Some(uid) = ft.uid else { continue };
-                let mut t = (false, false, false);
-                for fl in ft.flags() {
-                    match fl {
-                        async_imap::types::Flag::Seen => t.0 = true,
-                        async_imap::types::Flag::Flagged => t.1 = true,
-                        async_imap::types::Flag::Answered => t.2 = true,
-                        _ => {}
+            for set in sets {
+                let fetches: Vec<async_imap::types::Fetch> = self.sess().uid_fetch(&set, "(UID FLAGS)").await?.try_collect().await?;
+                for ft in &fetches {
+                    let Some(uid) = ft.uid else { continue };
+                    let mut t = (false, false, false);
+                    for fl in ft.flags() {
+                        match fl {
+                            async_imap::types::Flag::Seen => t.0 = true,
+                            async_imap::types::Flag::Flagged => t.1 = true,
+                            async_imap::types::Flag::Answered => t.2 = true,
+                            _ => {}
+                        }
                     }
+                    server.insert(uid, t);
                 }
-                server.insert(uid, t);
             }
             // 标记清单里没有的本机邮件先记下来，不当场删（锁不能跨下面的 await）
             let missing: Vec<(i64, u32)> = {
@@ -1511,9 +1537,52 @@ impl SessionWorker {
                     }
                 }
             }
+            Op::AppendPath { path, raw, seen, reply } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let flags = if seen { Some("(\\Seen)") } else { None };
+                match self.sess().append(&path, flags, None, &raw).await {
+                    Ok(()) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e @ (async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_))) => {
+                        let _ = reply.send(Err(e.to_string()));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e.to_string()));
+                        return Err(e.into());
+                    }
+                }
+            }
+            Op::Search { folder_id, query, reply } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                match self.search_remote(folder_id, &query).await {
+                    Ok(v) => {
+                        let _ = reply.send(Ok(v));
+                    }
+                    Err(RemoteErr::Proto(msg)) => {
+                        let _ = reply.send(Err(msg));
+                    }
+                    Err(RemoteErr::Conn(e)) => {
+                        let _ = reply.send(Err(e.to_string()));
+                        return Err(e);
+                    }
+                }
+            }
             Op::SyncFolder { folder_id } => {
                 if let Some(f) = self.folder_by_id(folder_id) {
                     self.sync_folder(&f, false).await?;
+                }
+            }
+            Op::SyncFolderQuiet { folder_id } => {
+                if let Some(f) = self.folder_by_id(folder_id) {
+                    self.skip_rules = true;
+                    let r = self.sync_folder(&f, false).await;
+                    self.skip_rules = false;
+                    r?;
                 }
             }
             Op::SyncAll => {
@@ -1586,6 +1655,96 @@ impl SessionWorker {
         let st = self.ctx.store.lock().unwrap();
         st.conn.query_row("SELECT id FROM folders WHERE account_id=? AND path=?", params![self.cfg.id, path], |r| r.get(0)).ok()
     }
+
+    /// 远程 UID SEARCH：返回 (这次新拉回的邮件头数, 命中的本地消息 id 列表，最多 80 个)
+    async fn search_remote(&mut self, folder_id: Option<i64>, query: &str) -> std::result::Result<(usize, Vec<i64>), RemoteErr> {
+        let toks = build_search_tokens(query);
+        if toks.is_empty() {
+            return Ok((0, vec![]));
+        }
+        let Some(f) = folder_id.and_then(|fid| self.folder_by_id(fid)).or_else(|| self.folder_by_role("inbox")) else {
+            return Ok((0, vec![]));
+        };
+        if self.select(&f.path).await.map_err(RemoteErr::Conn)?.exists == 0 {
+            return Ok((0, vec![]));
+        }
+        let ascii = toks.iter().all(|t| t.is_ascii());
+        let expr = toks.iter().map(|t| format!("TEXT \"{t}\"")).collect::<Vec<_>>().join(" ");
+        let found: HashSet<u32> = if ascii {
+            match self.sess().uid_search(&expr).await {
+                Ok(s) => s,
+                Err(e @ (async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_))) => return Err(RemoteErr::Proto(e.to_string())),
+                Err(e) => return Err(RemoteErr::Conn(e.into())),
+            }
+        } else {
+            let utf8 = format!("CHARSET UTF-8 {expr}");
+            match self.sess().uid_search(&utf8).await {
+                Ok(s) => s,
+                Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
+                    match self.sess().uid_search(&expr).await {
+                        Ok(s) => s,
+                        Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
+                            return Err(RemoteErr::Proto(tr!(
+                                "该邮箱服务器不支持中文远程搜索，可尝试英文/数字关键词，或在账号设置里扩大「历史邮件」范围",
+                                "This mail server doesn't support non-ASCII remote search. Try ASCII keywords or increase Mail history in account settings."
+                            )));
+                        }
+                        Err(e) => return Err(RemoteErr::Conn(e.into())),
+                    }
+                }
+                Err(e) => return Err(RemoteErr::Conn(e.into())),
+            }
+        };
+        if found.is_empty() {
+            return Ok((0, vec![]));
+        }
+        let mut uids: Vec<u32> = found.into_iter().collect();
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.truncate(80);
+        let local: HashMap<u32, i64> = {
+            let st = self.ctx.store.lock().unwrap();
+            let mut q = st.conn.prepare("SELECT uid, id FROM messages WHERE folder_id=? AND uid>0").map_err(|e| RemoteErr::Conn(e.into()))?;
+            let m = q.query_map([f.id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| RemoteErr::Conn(e.into()))?.filter_map(|x| x.ok()).collect();
+            m
+        };
+        let mut ids: Vec<i64> = vec![];
+        let mut missing: Vec<u32> = vec![];
+        for u in uids {
+            if let Some(&id) = local.get(&u) {
+                ids.push(id);
+            } else if missing.len() < 40 {
+                missing.push(u);
+            }
+        }
+        let mut fetched = 0usize;
+        if !missing.is_empty() {
+            let inserted = self.fetch_heads(&f, &missing).await.map_err(RemoteErr::Conn)?;
+            fetched = inserted.len();
+            ids.extend(inserted.into_iter().map(|x| x.0));
+            self.ctx.store.lock().unwrap().refresh_counts(self.cfg.id).map_err(RemoteErr::Conn)?;
+            let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": f.id }));
+        }
+        Ok((fetched, ids))
+    }
+}
+
+enum RemoteErr {
+    /// 服务器明确拒绝（NO/BAD）：不断开当前连接
+    Proto(String),
+    /// 传输/解析/本地错误：需要断开重连
+    Conn(anyhow::Error),
+}
+
+/// 清理 IMAP SEARCH 关键词：去掉换行、控制字符、引号和反斜杠，防命令注入，最多取 6 个词，单词上限 64 字符
+pub(crate) fn build_search_tokens(query: &str) -> Vec<String> {
+    query
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '"' | '\\') { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .take(6)
+        .map(|s| s.chars().take(64).collect())
+        .collect()
 }
 
 enum Wake {

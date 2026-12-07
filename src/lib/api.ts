@@ -71,7 +71,12 @@ export type Todo = {
 export type Att = { idx: number; name: string; size: number; mime: string; inline: boolean }
 export type MsgFull = MsgLite & { cc: Addr[]; replyTo: string; msgid: string; refs: string; inReplyTo: string; text: string; html: string; atts: Att[]; ai: AiResult | null; aiPending: boolean; todos: Todo[]; code: string }
 export type Draft = { id: number; accountId: number | null; to: Addr[]; cc: Addr[]; bcc: Addr[]; subject: string; body: string; replyMsg: number | null; mode: string; updated: number; attachments: string[]; quote: string; sig: number }
-export type ListQuery = { view: 'all' | 'important' | 'later' | 'bills' | 'followup' | 'sent' | 'folder'; accountId?: number | null; folderId?: number | null; filter?: string; search?: string; maxId?: number | null; threads?: boolean; keepId?: number | null; offset: number; limit: number }
+export type ListQuery = { view: 'all' | 'important' | 'later' | 'bills' | 'followup' | 'sent' | 'folder'; accountId?: number | null; folderId?: number | null; filter?: string; search?: string; maxId?: number | null; threads?: boolean; keepId?: number | null; hasAtt?: boolean; days?: number | null; onlyUnread?: boolean; includeIds?: number[]; offset: number; limit: number }
+export type ServerSearchOut = { fetched: number; ids: number[]; searched: number; failed: number; error: string }
+export type AttPreview = { name: string; mime: string; dataUrl: string }
+export type BackupSummary = { accounts: number; existingAccounts: number; rules: number; invoiceProjects: number; hasSettings: boolean; hasSecrets: boolean; exportedAt: number; appVersion: string }
+export type ImportBackupOut = { accountsAdded: number; accountsSkipped: number; rulesAdded: number; invoiceProjectsAdded: number; settingsApplied: boolean; secretsRestored: number; secretWarnings: number }
+export type ImportEmlOut = { imported: number; failed: number; truncated: boolean; failedPaths: string[]; errors: string[] }
 export type DigestItem = { id: number; accountId: number; who: string; subject: string; summary: string; date: number; seen: boolean; high: boolean }
 export type DigestTodo = { id: number; msgId: number | null; text: string; due: number | null }
 export type Digest = { reply: DigestItem[]; bills: DigestItem[]; todos: DigestTodo[]; followups: DigestItem[]; followupTotal: number; bulkUnread: number; newCount: number }
@@ -95,6 +100,9 @@ export const api = {
   counts: () => call<Counts>('get_counts'),
   folders: () => call<Folder[]>('get_folders'),
   list: (q: ListQuery) => call<{ items: MsgLite[]; total: number }>('list_messages', { q }),
+  /** 在 IMAP 服务器上搜旧邮件（每个账号最多拉回 40 封本机缺的邮件头） */
+  searchServer: (query: string, opts?: { accountId?: number | null; folderId?: number | null; role?: string | null }) =>
+    call<ServerSearchOut>('search_server', { query, accountId: opts?.accountId ?? null, folderId: opts?.folderId ?? null, role: opts?.role ?? null }),
   /** 把当前列表里的未读全部标为已读，返回标了哪些 */
   markViewRead: (q: ListQuery, dry = false) => call<number[]>('mark_view_read', { q, dry }),
   categoryCounts: (q: ListQuery) => call<CatCount[]>('category_counts', { q }),
@@ -137,6 +145,8 @@ export const api = {
   deleteDraft: (id: number) => call<void>('delete_draft', { id }),
   contacts: (q: string) => call<Addr[]>('contacts', { q }),
   saveAttachment: (msgId: number, idx: number) => call<string>('save_attachment', { msgId, idx }),
+  previewAttachment: (msgId: number, idx: number) => call<AttPreview>('preview_attachment', { msgId, idx }),
+  saveAllAttachments: (msgId: number, dir: string, idxs: number[]) => call<number>('save_all_attachments', { msgId, dir, idxs }),
   openUrl: (url: string) => call<void>('open_url', { url }),
   precheckSend: (d: DraftIn) => call<void>('precheck_send', { d }),
   openAttachment: (msgId: number, idx: number) => call<void>('open_attachment', { msgId, idx }),
@@ -179,8 +189,12 @@ export const api = {
   aiTest: () => call<{ ms: number; model: string }>('ai_test'),
   aiModels: () => call<string[]>('ai_models'),
   exportDiagnostics: () => call<string>('export_diagnostics'),
+  exportBackup: (path: string, password: string, includeSecrets: boolean) => call<BackupSummary>('export_backup', { path, password, includeSecrets }),
+  peekBackup: (path: string, password: string) => call<BackupSummary>('peek_backup', { path, password }),
+  importBackup: (path: string, password: string, applySettings: boolean) => call<ImportBackupOut>('import_backup', { path, password, applySettings }),
+  importEml: (accountId: number, folderId: number, paths: string[], markRead = true) => call<ImportEmlOut>('import_eml', { accountId, folderId, paths, markRead }),
   checkUpdate: () => call<{ version: string; notes: string } | null>('check_update'),
-  installUpdate: () => call<void>('install_update'),
+  installUpdate: () => call<boolean>('install_update'),
   statusList: () => call<Status[]>('status_list'),
   showMain: (boot = false) => call<void>('show_main', { boot }),
   quit: () => call<void>('quit'),

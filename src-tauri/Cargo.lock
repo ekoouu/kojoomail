@@ -2331,15 +2331,18 @@ dependencies = [
 
 [[package]]
 name = "kojoomail"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
+ "aes",
  "anyhow",
  "async-imap",
  "base64 0.22.1",
+ "cbc",
  "chrono",
  "dirs 5.0.1",
  "futures",
  "getrandom 0.3.4",
+ "hmac",
  "keyring",
  "lettre",
  "mail-builder",

@@ -118,6 +118,8 @@ export default function MailList() {
   const selectionAnchor = useRef<number | null>(null)
   const menu = useMenu()
   const [drafts, setDrafts] = useState<Draft[] | null>(null)
+  const [srvBusy, setSrvBusy] = useState(false)
+  const srvSeq = useRef(0)
   const isDrafts = s.view.kind === 'drafts'
   // 列表里写的账号名：有显示名称用显示名称，没有就用 @ 前面那段；两个账号写出来一样时（sales@a / sales@b）写完整邮箱
   const acctShort = (id: number) => {
@@ -150,6 +152,39 @@ export default function MailList() {
     ...(subsTotal > 0 ? [{ label: L(`订阅全部归档（${subsTotal}）`, `Archive all newsletters (${subsTotal})`), icon: 'archive', run: () => s.bulkArchive({ filter: 'cat:订阅' }, L('订阅邮件', 'newsletters')) }] : []),
     ...(notesTotal > 0 ? [{ label: L(`通知全部归档（${notesTotal}）`, `Archive all notifications (${notesTotal})`), icon: 'archive', run: () => s.bulkArchive({ filter: 'cat:通知' }, L('通知邮件', 'notifications')) }] : []),
   ])
+
+  useEffect(() => {
+    // 关键词、账号筛选或视图切换时取消旧的服务器搜索状态展示
+    srvSeq.current++
+    setSrvBusy(false)
+  }, [s.search, s.searchOpts.accountId, s.view])
+
+  const runServerSearch = async () => {
+    const q = s.search.trim()
+    if (!q || srvBusy) return
+    const accId = s.searchOpts.accountId
+    const seq = ++srvSeq.current
+    setSrvBusy(true)
+    try {
+      const folderId = s.view.kind === 'folder' ? s.view.folderId : null
+      const role = s.view.kind === 'sent' ? 'sent' : null
+      const res = await api.searchServer(q, { accountId: accId, folderId, role })
+      const nowState = useApp.getState()
+      if (seq !== srvSeq.current || nowState.search.trim() !== q || nowState.searchOpts.accountId !== accId) return
+      const curIds = useApp.getState().searchOpts.serverIds
+      const merged = [...new Set([...curIds, ...res.ids])].slice(0, 200)
+      if (merged.length !== curIds.length) s.setSearchOpts({ serverIds: merged }, true)
+      else if (res.fetched > 0) s.loadList(true)
+      const part = res.failed > 0 ? L(`（${res.failed} 个账号未响应）`, ` (${res.failed} failed)`) : ''
+      if (res.fetched > 0) s.toast(L(`从服务器拉回 ${res.fetched} 封旧邮件${part}`, `Fetched ${plural(res.fetched, '', 'older email')} from server${part}`))
+      else if (res.ids.length > 0) s.toast(L(`服务器命中 ${res.ids.length} 封（均已在本地）${part}`, `${plural(res.ids.length, '', 'match')} on server (already synced)${part}`))
+      else s.toast(L(`服务器上没有找到更多匹配邮件${part}`, `No additional matches on server${part}`))
+    } catch (e) {
+      if (seq === srvSeq.current) s.toast(errText(e), { kind: 'err', ttl: 7000 })
+    } finally {
+      if (seq === srvSeq.current) setSrvBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (!isDrafts) return
@@ -255,6 +290,47 @@ export default function MailList() {
             <button className="tb" aria-label={L('更多操作', 'More actions')} data-tip={L('更多操作', 'More actions')} onClick={(e) => bulkMore(e.currentTarget)}><Icon name="more" size={15} /></button>
             <button className="tb" aria-label={L('取消选择', 'Clear selection')} data-tip={L('取消选择', 'Clear selection')} onClick={() => s.set({ checked: new Set() })}><Icon name="x" size={15} /></button>
           </div>
+        ) : !isDrafts && s.search ? (
+          <div className="search-chips" role="group" aria-label={L('搜索筛选', 'Search filters')}>
+            <button type="button" className={`schip${s.searchOpts.hasAtt ? ' on' : ''}`} aria-pressed={s.searchOpts.hasAtt} onClick={() => s.setSearchOpts({ hasAtt: !s.searchOpts.hasAtt })}>
+              <Icon name="clip" size={12} />{L('有附件', 'Attachment')}
+            </button>
+            <button type="button" className={`schip${s.searchOpts.onlyUnread ? ' on' : ''}`} aria-pressed={s.searchOpts.onlyUnread} onClick={() => s.setSearchOpts({ onlyUnread: !s.searchOpts.onlyUnread })}>
+              {L('未读', 'Unread')}
+            </button>
+            <select
+              className={`schip${s.searchOpts.days ? ' on' : ''}`}
+              aria-label={L('时间范围', 'Time range')}
+              value={s.searchOpts.days ?? ''}
+              onChange={(e) => s.setSearchOpts({ days: e.target.value ? Number(e.target.value) : null })}
+            >
+              <option value="">{L('全部时间', 'Any time')}</option>
+              <option value="7">{L('7 天内', 'Past 7 days')}</option>
+              <option value="30">{L('30 天内', 'Past 30 days')}</option>
+              <option value="365">{L('1 年内', 'Past year')}</option>
+            </select>
+            {s.accounts.length > 1 && (
+              <select
+                className={`schip${s.searchOpts.accountId != null ? ' on' : ''}`}
+                aria-label={L('筛选账号', 'Filter account')}
+                value={s.searchOpts.accountId ?? ''}
+                onChange={(e) => s.setSearchOpts({ accountId: e.target.value ? Number(e.target.value) : null, serverIds: [] })}
+              >
+                <option value="">{L('全部邮箱', 'All accounts')}</option>
+                {s.accounts.map((a) => <option key={a.id} value={a.id}>{acctShort(a.id)}</option>)}
+              </select>
+            )}
+            <button
+              type="button"
+              className="schip srv"
+              disabled={srvBusy}
+              title={L('向邮箱服务器搜索尚未下载到本地的旧邮件（每个账号最多拉回 40 封邮件头）', 'Search mail server for older messages not yet synced (up to 40 headers per account)')}
+              onClick={runServerSearch}
+            >
+              {srvBusy ? <span className="spin" /> : <Icon name="cloud" size={12} />}
+              {srvBusy ? L('搜索中…', 'Searching…') : L('在服务器上搜', 'Search server')}
+            </button>
+          </div>
         ) : !isDrafts && !s.search && (
           <div className="tabs-scroll" style={{ marginTop: 12 }}>
             <Seg value={s.filter} onChange={s.setFilter} options={tabs} />
@@ -287,7 +363,13 @@ export default function MailList() {
             </div>
           ))
         ) : s.items.length === 0 ? (
-          s.search ? <Empty icon="search" title={L(`没找到「${s.search}」`, `Nothing found for "${s.search}"`)} sub={L('搜的是所有账号的标题、发件人和正文', 'Searched subjects, senders and bodies in all accounts')} />
+          s.search ? (
+            <Empty icon="search" title={L(`没找到「${s.search}」`, `Nothing found for "${s.search}"`)} sub={L('已搜本地标题、发件人、已下载正文和附件名；没同步下来的旧邮件可试试服务器搜索', 'Searched subjects, senders, downloaded bodies and attachment names. Try searching the server for older mail.')}>
+              <button type="button" className="btn sm sq" disabled={srvBusy} onClick={runServerSearch}>
+                {srvBusy ? L('正在服务器搜索…', 'Searching server…') : L('在服务器上搜', 'Search server')}
+              </button>
+            </Empty>
+          )
             : s.filter !== 'all' ? <Empty icon="inbox" title={L('这里是空的', 'Nothing here')} sub={L('换个筛选看看', 'Try another filter')} />
             : s.view.kind === 'all' ? <Empty icon="todo" title={L('都处理完了', 'All caught up')} sub={L('新邮件会自动出现在这里', 'New emails will show up here')} />
             : <Empty icon="inbox" title={L('这里是空的', 'Nothing here')} />
@@ -333,7 +415,7 @@ export default function MailList() {
                       {(th ? th.hasAtt : m.hasAtt) && <Icon name="clip" size={13} style={{ color: 'var(--ter)', alignSelf: 'center' }} />}
                       {(th ? th.flagged : m.flagged) && <Icon name="flag" size={13} className="flag" style={{ alignSelf: 'center' }} />}
                       {/* 是哪个邮箱收到 / 发出的：混着看多个账号时，在时间前面写账号名（以前是头像右下角的色点，看着像未读提醒） */}
-                      {s.accounts.length > 1 && acc && !viewAcc && (
+                      {s.accounts.length > 1 && acc && !(s.search ? s.searchOpts.accountId : viewAcc) && (
                         <span className="acctname truncate" style={{ '--ac': acc.color } as CSSProperties} title={acc.email}>{acctShort(acc.id)}</span>
                       )}
                       <span className="time">{shortTime(m.date)}</span>

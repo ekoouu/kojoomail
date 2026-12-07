@@ -3,9 +3,20 @@
 //! 检查更新的地址和公钥在 tauri.conf.json 的 plugins.updater
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
+
+/// 同一时刻只允许跑一次下载安装；RAII 保证出错 / 超时 / 提前返回都会清掉
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+struct InstallGuard;
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -45,12 +56,56 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> 
     check(&app).await
 }
 
-/// 下载、验签、运行安装包（安装时程序会退出），装完重启
+/// 下载、验签、运行安装包（安装时程序会退出），装完重启。
+/// 返回 Ok(false) 表示已经是最新版（前端直接收起卡片并提示），正常安装重启不会返回
 #[tauri::command]
-pub async fn install_update(app: AppHandle) -> Result<(), String> {
-    let u = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| tr!("检查更新失败：{e}", "Couldn't check for updates: {e}"))?.ok_or(crate::i18n::t("已经是最新版", "You're on the latest version"))?;
-    crate::applog::info(&format!("开始更新到 {}", u.version));
-    u.download_and_install(|_, _| {}, || {}).await.map_err(|e| {
+pub async fn install_update(app: AppHandle) -> Result<bool, String> {
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err(crate::i18n::t("正在下载更新，请稍候", "An update is already downloading").into());
+    }
+    let _guard = InstallGuard;
+    let Some(u) = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| tr!("检查更新失败：{e}", "Couldn't check for updates: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let ver = u.version.clone();
+    let notes = u.body.clone().unwrap_or_default();
+    crate::applog::info(&format!("开始更新到 {ver}"));
+    // 先把实际要装的版本号和说明同步给前端（防止期间发了更新版本导致卡片显示旧版本）
+    let _ = app.emit("update-progress", serde_json::json!({ "version": &ver, "notes": &notes, "done": 0u64, "total": 0u64 }));
+    // 下载进度报给界面右下角的更新卡片：每多 1% 报一次；下完开始安装时再报一次
+    let (a1, a2) = (app.clone(), app.clone());
+    let (v1, v2) = (ver.clone(), ver.clone());
+    let (mut done, mut last) = (0u64, u64::MAX);
+    tokio::time::timeout(
+        Duration::from_secs(600),
+        u.download_and_install(
+            move |n, total| {
+                done += n as u64;
+                let total = total.filter(|&t| t > 0);
+                let pct = total.map(|t| done * 100 / t).unwrap_or(done / (256 * 1024));
+                if pct != last {
+                    last = pct;
+                    let _ = a1.emit("update-progress", serde_json::json!({ "version": &v1, "done": done, "total": total }));
+                }
+            },
+            move || {
+                let _ = a2.emit("update-progress", serde_json::json!({ "version": &v2, "installing": true }));
+            },
+        ),
+    )
+    .await
+    .map_err(|_| {
+        let msg = crate::i18n::t("下载更新超时，请检查网络后重试", "Update download timed out. Check your network and try again.").to_string();
+        crate::applog::warn(&msg);
+        msg
+    })?
+    .map_err(|e| {
         crate::applog::warn(&tr!("更新失败：{e}", "Update failed: {e}"));
         tr!("更新失败：{e}", "Update failed: {e}")
     })?;

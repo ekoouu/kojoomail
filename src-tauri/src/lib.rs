@@ -8,6 +8,7 @@ macro_rules! tr {
 mod ai;
 mod applog;
 mod assist;
+mod backup;
 mod commands;
 mod graph;
 mod i18n;
@@ -33,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Listener, Manager, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
 
 pub struct Ctx {
@@ -283,6 +285,22 @@ pub fn run() {
             ai::spawn(ctx.clone(), ai_rx);
             update::spawn(app.handle().clone());
 
+            // 点击系统新邮件通知直达对应邮件（#19）；必须在发出任何通知之前注册
+            {
+                let h = app.handle().clone();
+                let _ = app.notification().on_action(move |ev| {
+                    if ev.action_id() == "dismiss" {
+                        return;
+                    }
+                    let msg_id = ev.notification().and_then(|n| ai::notif_msg_id(n.id()));
+                    let h_ui = h.clone();
+                    let _ = h.run_on_main_thread(move || show_main(&h_ui));
+                    if let Some(id) = msg_id {
+                        let _ = tauri::Emitter::emit(&h, "open-mail", id);
+                    }
+                });
+            }
+
             // 新邮件提醒：会被 AI 分析的先等结果，其余马上提醒
             let c2 = ctx.clone();
             tauri::async_runtime::spawn(async move {
@@ -512,6 +530,7 @@ pub fn run() {
             assist::ai_followup,
             commands::get_folders,
             commands::list_messages,
+            commands::search_server,
             commands::get_message,
             commands::thread_messages,
             commands::mark,
@@ -525,6 +544,9 @@ pub fn run() {
             commands::open_folder,
             commands::empty_folder,
             commands::open_attachment,
+            commands::preview_attachment,
+            commands::save_all_attachments,
+            commands::import_eml,
             commands::print_html,
             commands::sync_now,
             commands::test_account,
@@ -570,6 +592,9 @@ pub fn run() {
             commands::ai_test,
             commands::ai_models,
             commands::export_diagnostics,
+            backup::export_backup,
+            backup::peek_backup,
+            backup::import_backup,
             update::check_update,
             update::install_update,
             commands::has_ai_key,

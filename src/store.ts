@@ -1,10 +1,12 @@
 import { create } from 'zustand'
 import { ask } from './lib/ask'
 import { api, errText, type Account, type AskOut, type CatCount, type Counts, type Folder, type MsgFull, type MsgLite, type Settings, type Status, type DraftIn } from './lib/api'
-import { L, syncLang } from './lib/i18n'
+import { EN, L, syncLang } from './lib/i18n'
 
 /** 点了发送、还在可撤销倒计时里的邮件数：这时不能重新加载界面（换语言） */
 export const pendingSends = { n: 0 }
+/** 写信窗口当前活跃时的自动存草稿钩子：最小化/开新邮件/更新前先替用户保存上一封 */
+export const composeSaver: { fn: null | ((silent?: boolean) => Promise<void>) } = { fn: null }
 
 export type View =
   | { kind: 'all'; accountId?: number }
@@ -23,12 +25,17 @@ export type Compose = {
   /** 重新打开草稿 / 撤销发送：整封恢复（抄送、密送、附件、回复关系） */
   draft?: DraftIn
 }
+/** 右下角更新卡片的状态。ready 等用户点；downloading / installing 是点了「更新并重启」之后；error 可以再试 */
+export type UpdateState = { version: string; notes: string; phase: 'ready' | 'downloading' | 'installing' | 'error'; done: number; total: number; error: string }
 export type Toast = { id: number; text: string; kind?: 'err'; action?: { label: string; run: () => void }; ttl?: number }
 export type Page = 'mail' | 'todo' | 'digest' | 'settings' | 'invoices'
+export type SearchOpts = { hasAtt: boolean; onlyUnread: boolean; days: number | null; accountId: number | null; serverIds: number[] }
+const EMPTY_SEARCH_OPTS: SearchOpts = { hasAtt: false, onlyUnread: false, days: null, accountId: null, serverIds: [] }
 
 const PAGE = 80
 let seq = 0
 let listRequestSeq = 0
+let openComposeSeq = 0
 
 type S = {
   ready: boolean
@@ -51,6 +58,7 @@ type S = {
   /** 当前视图里各 AI 分类的封数（分类页签、整理用） */
   cats: CatCount[]
   search: string
+  searchOpts: SearchOpts
   /** 问邮箱：搜索框里的问题交给 AI 回答 */
   ask: { q: string; busy: boolean; out?: AskOut; err?: string } | null
   /** 从简报、问邮箱出处打开的、不在当前列表里的那封：列表刷新时别把它关掉 */
@@ -73,18 +81,22 @@ type S = {
   openLoading: boolean
   openError: string
   compose: Compose | null
+  /** 写信窗口最小化停靠在底部（方便边翻老邮件边写信） */
+  composeMin: boolean
   addAccount: false | string
   repairAccount: number | null
   /** 教程弹窗（欢迎页用；有账号后在设置里看） */
   guide: boolean
   toasts: Toast[]
+  update: UpdateState | null
 
   set: (p: Partial<S>) => void
-  boot: () => Promise<void>
+  boot: (opts?: { skipLangReload?: boolean }) => Promise<boolean>
   refreshMeta: () => Promise<void>
   go: (v: View) => void
   setFilter: (f: string) => void
   doSearch: (q: string) => void
+  setSearchOpts: (p: Partial<SearchOpts>, silent?: boolean) => void
   loadList: (silent?: boolean) => Promise<void>
   loadMore: () => Promise<void>
   select: (id: number | null) => Promise<void>
@@ -114,10 +126,26 @@ type S = {
   openAiSettings: () => void
   /** 下载并安装新版本（装完自动重启） */
   installUpdate: (version: string) => Promise<void>
+  /** 有新版本：亮出更新卡片。force = 用户自己点的「检查更新」，不管之前点没点过「以后再说」 */
+  offerUpdate: (version: string, notes: string, force?: boolean) => void
+  dismissUpdate: () => void
+  updateProgress: (p: { version?: string; notes?: string; done?: number; total?: number | null; installing?: boolean }) => void
   toast: (text: string, opt?: Partial<Toast>) => number
   drop: (id: number) => void
   saveSettings: (p: Partial<Settings>) => Promise<void>
 }
+
+/** 点了「以后再说」的版本和时间：同一个版本 3 天内不再自己弹出来（「检查更新」不受这个限制） */
+const UPDATE_LATER = 'kjm.update.later'
+let updateAsking = false
+function updateSnoozed(version: string): boolean {
+  try {
+    const [v, at] = (localStorage.getItem(UPDATE_LATER) || '').split('|')
+    const diff = Date.now() - Number(at)
+    return v === version && diff >= 0 && diff < 3 * 86400_000
+  } catch { return false }
+}
+const updateBusy = (u: UpdateState | null) => !!u && (u.phase === 'downloading' || u.phase === 'installing')
 
 const NO_THREAD = { thread: [] as MsgLite[], expanded: {} as Record<number, MsgFull>, threadKey: null as string | null }
 /** 现在的列表是不是按会话显示（搜索结果和重点、稍后处理等视图仍按单封） */
@@ -133,15 +161,21 @@ const keepIdFor = (s: Pick<S, 'filter' | 'selected' | 'pinned' | 'items' | 'thre
 }
 const unreadIn = (list: MsgLite[]) => list.filter((x) => !x.seen && x.role !== 'sent' && x.role !== 'drafts').length
 
-const queryFor = (s: Pick<S, 'view' | 'filter' | 'search' | 'settings'>, offset: number, limit: number) => {
+const queryFor = (s: Pick<S, 'view' | 'filter' | 'search' | 'searchOpts' | 'settings'>, offset: number, limit: number) => {
   const v = s.view
+  const searching = !!s.search.trim()
   return {
     threads: !!s.settings?.conversationView,
     view: (v.kind === 'drafts' ? 'all' : v.kind === 'folder' ? 'folder' : v.kind) as 'all' | 'important' | 'later' | 'bills' | 'followup' | 'sent' | 'folder',
-    accountId: v.kind === 'all' ? v.accountId ?? null : v.kind === 'folder' ? v.accountId : null,
+    accountId: searching ? s.searchOpts.accountId : v.kind === 'all' ? v.accountId ?? null : v.kind === 'folder' ? v.accountId : null,
     folderId: v.kind === 'folder' ? v.folderId : null,
-    filter: s.filter,
+    // 搜索时分类/未读页签已隐藏，改由搜索筛选胶囊全权控制，避免旧页签暗中过滤搜索结果
+    filter: searching ? undefined : s.filter,
     search: s.search,
+    hasAtt: searching && s.searchOpts.hasAtt ? true : undefined,
+    onlyUnread: searching && s.searchOpts.onlyUnread ? true : undefined,
+    days: searching && s.searchOpts.days ? s.searchOpts.days : null,
+    includeIds: searching && s.searchOpts.serverIds.length ? s.searchOpts.serverIds : undefined,
     offset,
     limit,
   }
@@ -196,6 +230,7 @@ export const useApp = create<S>((set, get) => ({
   filter: 'all',
   cats: [],
   search: '',
+  searchOpts: { ...EMPTY_SEARCH_OPTS },
   ask: null,
   pinned: null,
   items: [],
@@ -210,21 +245,25 @@ export const useApp = create<S>((set, get) => ({
   openLoading: false,
   openError: '',
   compose: null,
+  composeMin: false,
   addAccount: false,
   repairAccount: null,
   guide: false,
   toasts: [],
+  update: null,
 
   set: (p) => set(p),
 
-  boot: async () => {
+  boot: async (opts) => {
     const b = await api.bootstrap()
-    // 设置里的语言和当前显示的不一样（换了系统语言、或在别处改过）：重新加载成对的语言
-    if (syncLang(b.lang)) return
+    const langChanged = b.lang !== (EN ? 'en' : 'zh')
+    // 设置里的语言和当前显示的不一样（换了系统语言、或在别处改过）：重新加载成对的语言（导入备份时可跳过强刷，以免打断发信/草稿/提示条）
+    if (!opts?.skipLangReload && syncLang(b.lang)) return true
     const status: Record<number, Status> = {}
     for (const s of b.status) status[s.accountId] = s
     set({ accounts: b.accounts, folders: b.folders, settings: b.settings, status, counts: b.counts, aiConfigured: b.aiConfigured, aiUsedToday: b.aiUsedToday, version: b.version, exePath: b.exePath ?? '', oauth: b.oauth, ready: true })
     if (b.accounts.length) await get().loadList()
+    return langChanged
   },
 
   refreshMeta: async () => {
@@ -235,7 +274,7 @@ export const useApp = create<S>((set, get) => ({
   },
 
   go: (v) => {
-    set({ pinned: null, page: 'mail', view: v, filter: 'all', cats: [], search: '', selected: null, open: null, ...NO_THREAD, checked: new Set(), items: [], loading: true })
+    set({ pinned: null, page: 'mail', view: v, filter: 'all', cats: [], search: '', searchOpts: { ...EMPTY_SEARCH_OPTS }, selected: null, open: null, ...NO_THREAD, checked: new Set(), items: [], loading: true })
     if (v.kind === 'folder') api.openFolder(v.folderId).catch(() => {})
     if (v.kind !== 'drafts') get().loadList()
     else set({ loading: false })
@@ -248,10 +287,29 @@ export const useApp = create<S>((set, get) => ({
 
   doSearch: (q) => {
     const t = q.trim()
-    set({ pinned: null, page: 'mail', search: t, ask: null, selected: null, open: null, ...NO_THREAD, checked: new Set(), items: [], loading: true })
+    const cur = get()
+    const v = cur.view
+    const viewAcc = v.kind === 'all' ? v.accountId ?? null : v.kind === 'folder' ? v.accountId : null
+    const nextOpts: SearchOpts = !t
+      ? { ...EMPTY_SEARCH_OPTS }
+      : cur.search
+        ? { ...cur.searchOpts, serverIds: [] }
+        : { ...EMPTY_SEARCH_OPTS, accountId: viewAcc }
+    set({ pinned: null, page: 'mail', search: t, searchOpts: nextOpts, ask: null, selected: null, open: null, ...NO_THREAD, checked: new Set(), items: [], loading: true })
     get().loadList()
     // 像是在提问（问号结尾、疑问词开头）就直接问 AI，结果显示在搜索结果上方
     if (t && get().aiConfigured && isQuestion(t)) get().askAi(t)
+  },
+
+  setSearchOpts: (p, silent) => {
+    const next = { ...get().searchOpts, ...p }
+    if (silent) {
+      set({ searchOpts: next })
+      get().loadList(true)
+      return
+    }
+    set({ pinned: null, searchOpts: next, selected: null, open: null, ...NO_THREAD, checked: new Set(), items: [], loading: true })
+    get().loadList()
   },
 
   askAi: async (q) => {
@@ -267,7 +325,7 @@ export const useApp = create<S>((set, get) => ({
   openMsg: async (id, view) => {
     // 指定了视图（待跟进、账单发票）就切过去；否则留在原地（问邮箱的答案、搜索结果都还在），信不在列表里也照样打开
     if (view) {
-      set({ page: 'mail', view, filter: 'all', cats: [], search: '', ask: null, ...NO_THREAD, checked: new Set() })
+      set({ page: 'mail', view, filter: 'all', cats: [], search: '', searchOpts: { ...EMPTY_SEARCH_OPTS }, ask: null, ...NO_THREAD, checked: new Set() })
       await get().loadList()
     } else if (get().page !== 'mail') {
       set({ page: 'mail' })
@@ -281,7 +339,9 @@ export const useApp = create<S>((set, get) => ({
     const s = get()
     try {
       // 封数是确认框里给用户看过的；这里不用当前列表的 maxId（换了筛选、视图时它对不上）
-      const ids = await api.viewIds({ ...queryFor(s, 0, 1), search: '', ...over, maxId: null })
+      const v = s.view
+      const viewAcc = v.kind === 'all' ? v.accountId ?? null : v.kind === 'folder' ? v.accountId : null
+      const ids = await api.viewIds({ ...queryFor(s, 0, 1), accountId: viewAcc, search: '', hasAtt: undefined, onlyUnread: undefined, days: null, includeIds: undefined, ...over, maxId: null })
       if (!ids.length) { s.toast(L(`没有要归档的${what}`, `No ${what} to archive`)); return }
       if (!await ask(L(`把 ${ids.length} 封${what}都归档？归档后可以在「归档」文件夹里找到，弹出的提示里也能撤销。`, `Archive ${ids.length} ${what}? You'll find them in the Archive folder, and you can undo from the notice that appears.`))) return
       await get().move(ids, 'archive', L('归档', 'archived'))
@@ -526,12 +586,83 @@ export const useApp = create<S>((set, get) => ({
     get().refreshMeta()
   },
 
-  openCompose: (mode, base = null, extra = {}) => set({ compose: { key: ++seq, mode, base, ...extra } }),
+  openCompose: (mode, base = null, extra = {}) => {
+    const prev = get().compose
+    const ticket = ++openComposeSeq
+    const open = () => {
+      if (ticket !== openComposeSeq) return
+      set({ compose: { key: ++seq, mode, base, ...extra }, composeMin: false })
+    }
+    if (prev && composeSaver.fn) {
+      const save = composeSaver.fn
+      save(false).catch(() => {}).finally(open)
+      return
+    }
+    open()
+  },
   openAiSettings: () => set({ page: 'settings', settingsTab: 'ai' }),
   installUpdate: async (version) => {
-    if (get().compose && !await ask(L('写信窗口还开着，更新会关闭程序（草稿会自动保存）。继续吗？', "You're still writing an email. Updating will close the app (your draft is saved automatically). Continue?"))) return
-    const t = get().toast(L(`正在下载 ${version}…装好后会自动重启`, `Downloading ${version}… The app will restart when it's installed`), { ttl: 600000 })
-    try { await api.installUpdate() } catch (e) { get().drop(t); get().toast(errText(e), { kind: 'err', ttl: 8000 }) }
+    // 已经在确认 / 下载 / 安装：连点两下不再开第二次
+    if (updateAsking || updateBusy(get().update)) return
+    if (pendingSends.n > 0) {
+      get().toast(L('有邮件正在发送，请等几秒发送完成后再更新', 'An email is still being sent. Wait a few seconds before updating'), { kind: 'err' })
+      return
+    }
+    if (get().compose) {
+      updateAsking = true
+      let ok = false
+      try {
+        ok = await ask(L('写信窗口还开着，更新会关闭程序（草稿会自动保存）。继续吗？', "You're still writing an email. Updating will close the app (your draft is saved automatically). Continue?"))
+      } finally {
+        updateAsking = false
+      }
+      if (!ok) return
+      await composeSaver.fn?.(true).catch(() => {})
+    }
+    // 确认弹框期间可能已经开始更新，或刚点了发送
+    const cur = get().update
+    if (updateBusy(cur)) return
+    if (pendingSends.n > 0) {
+      get().toast(L('有邮件正在发送，请等几秒发送完成后再更新', 'An email is still being sent. Wait a few seconds before updating'), { kind: 'err' })
+      return
+    }
+    set({ update: { version: cur?.version ?? version, notes: cur?.notes ?? '', phase: 'downloading', done: 0, total: 0, error: '' } })
+    try {
+      const started = await api.installUpdate()
+      if (!started) {
+        set({ update: null })
+        get().toast(L('已经是最新版', "You're up to date"))
+        return
+      }
+      // 装好后正常由后端重启，若意外返回则提示用户手动重启
+      const u = get().update
+      if (u) set({ update: { ...u, phase: 'error', error: L('更新已下载，请手动重启 Kojoo Mail 完成安装', 'Update downloaded. Please restart Kojoo Mail to finish installing.') } })
+    } catch (e) {
+      const u = get().update
+      if (u) set({ update: { ...u, phase: 'error', error: errText(e) } })
+    }
+  },
+  offerUpdate: (version, notes, force = false) => {
+    if (updateBusy(get().update)) return
+    if (!force && updateSnoozed(version)) return
+    set({ update: { version, notes, phase: 'ready', done: 0, total: 0, error: '' } })
+  },
+  dismissUpdate: () => {
+    const u = get().update
+    if (!u || updateBusy(u)) return
+    try { localStorage.setItem(UPDATE_LATER, `${u.version}|${Date.now()}`) } catch { /* 存不上就下次再提醒 */ }
+    set({ update: null })
+  },
+  updateProgress: (p) => {
+    const u = get().update
+    if (!u || !updateBusy(u)) return
+    const next: UpdateState = {
+      ...u,
+      ...(p.version ? { version: p.version } : {}),
+      ...(p.notes !== undefined ? { notes: p.notes } : {}),
+    }
+    if (p.installing) set({ update: { ...next, phase: 'installing' } })
+    else set({ update: { ...next, done: p.done ?? next.done, total: p.total ?? next.total } })
   },
 
   toast: (text, opt = {}) => {
@@ -545,9 +676,9 @@ export const useApp = create<S>((set, get) => ({
   saveSettings: async (p) => {
     const cur = get().settings
     if (!cur) return
-    // 换语言要重新加载界面：写信窗口开着、或刚点了发送还在可撤销的那几秒里，会丢内容或发不出去
-    if (p.language !== undefined && p.language !== cur.language && (get().compose || pendingSends.n > 0)) {
-      get().toast(L('先关闭写信窗口、等发送完成，再切换语言', 'Close the compose window and wait for sending to finish before switching language'), { kind: 'err' })
+    // 换语言要重新加载界面：写信窗口开着、刚点了发送还在可撤销的那几秒、或正在下载安装更新时不能重载
+    if (p.language !== undefined && p.language !== cur.language && (get().compose || pendingSends.n > 0 || updateBusy(get().update))) {
+      get().toast(L('先关闭写信窗口、等发送或更新完成，再切换语言', 'Close the compose window and wait for sending or updating to finish before switching language'), { kind: 'err' })
       return
     }
     const next = { ...cur, ...p }
@@ -563,7 +694,7 @@ export const useApp = create<S>((set, get) => ({
       // 保存期间可能打开了写信窗口或点了发送：那就先不重新加载，下次启动生效
       if (p.language !== undefined) {
         const lang = await api.uiLang()
-        if (get().compose || pendingSends.n > 0) get().toast(L('语言已保存，下次启动时生效', 'Language saved. It takes effect the next time Kojoo Mail starts'))
+        if (get().compose || pendingSends.n > 0 || updateBusy(get().update)) get().toast(L('语言已保存，下次启动时生效', 'Language saved. It takes effect the next time Kojoo Mail starts'))
         else syncLang(lang)
       }
     } catch (e) {

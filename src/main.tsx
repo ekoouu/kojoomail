@@ -19,6 +19,7 @@ import SettingsPage from './views/Settings'
 import Welcome from './views/Welcome'
 import { AddAccount, RepairAccount } from './views/AccountSheets'
 import { GuideSheet } from './views/Guide'
+import UpdateCard from './views/UpdateCard'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { L } from './lib/i18n'
 
@@ -78,11 +79,19 @@ function useBackendEvents() {
         if (useApp.getState().selected === p.msgId) reopen = true
         refresh()
       }),
-      on<{ version: string; notes: string }>('update-available', (u) => {
-        const s = useApp.getState()
-        s.toast(L(`有新版本 ${u.version}${u.notes ? `：${u.notes.slice(0, 60)}` : ''}`, `Version ${u.version} is available${u.notes ? `: ${u.notes.slice(0, 60)}` : ''}`), { action: { label: L('更新', 'Update'), run: () => useApp.getState().installUpdate(u.version) }, ttl: 30000 })
-      }),
+      on<{ version: string; notes: string }>('update-available', (u) => useApp.getState().offerUpdate(u.version, u.notes)),
+      on<{ version?: string; notes?: string; done?: number; total?: number | null; installing?: boolean }>('update-progress', (p) => useApp.getState().updateProgress(p)),
       on('tray-compose', () => { const s = useApp.getState(); if (s.accounts.length) s.openCompose('new') }),
+      on<number>('open-mail', (id) => {
+        const s = useApp.getState()
+        if (!s.accounts.length) return
+        const patch: Partial<typeof s> = {}
+        if (s.compose && !s.composeMin) patch.composeMin = true
+        if (s.guide) patch.guide = false
+        if (s.movePick) patch.movePick = null
+        if (Object.keys(patch).length) s.set(patch)
+        s.openMsg(id, { kind: 'all' })
+      }),
     ]
     return () => { subs.forEach((p) => p.then((f) => f())) }
   }, [])
@@ -92,13 +101,15 @@ function useShortcuts(searchRef: React.RefObject<HTMLInputElement>) {
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const s = useApp.getState()
+      if (document.querySelector('.lightbox')) return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); searchRef.current?.focus(); return }
       if ((e.ctrlKey || e.metaKey) && e.key === ',') { e.preventDefault(); s.set({ page: 'settings' }); return }
       // Ctrl+A：选中列表里已加载的全部邮件（输入框里照常全选文字）
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !isTyping(e) && s.page === 'mail' && !s.compose && !s.addAccount && !s.repairAccount && !s.movePick && !s.guide && s.view.kind !== 'drafts' && s.items.length && !document.querySelector('.sheet, .menu')) {
+      const composeModal = !!s.compose && !s.composeMin
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !isTyping(e) && s.page === 'mail' && !composeModal && !s.addAccount && !s.repairAccount && !s.movePick && !s.guide && s.view.kind !== 'drafts' && s.items.length && !document.querySelector('.sheet, .menu, .lightbox')) {
         e.preventDefault(); s.set({ checked: new Set(s.items.map((m) => m.id)) }); return
       }
-      if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey || s.compose || s.addAccount || s.repairAccount || s.movePick || s.guide || document.querySelector('.menu, .sheet')) return
+      if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey || composeModal || s.addAccount || s.repairAccount || s.movePick || s.guide || document.querySelector('.menu, .sheet, .lightbox')) return
       if (!s.accounts.length) return
       const idx = curRow(s)
       const cur = s.open
@@ -166,6 +177,7 @@ function App() {
       {s.addAccount && <AddAccount />}
       {s.repairAccount && <RepairAccount />}
       <GuideSheet />
+      <UpdateCard />
       <Toasts />
     </div>
   )

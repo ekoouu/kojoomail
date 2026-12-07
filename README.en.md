@@ -36,7 +36,7 @@ It is a desktop app, and your mail stays on your own computer. The AI uses your 
 
 Gmail, Outlook, iCloud, QQ Mail, NetEase 163/126, company mail and any account that supports IMAP. All accounts share one timeline, each with its own color. Replies go out from the address the email was sent to, so you never answer from the wrong account.
 
-Gmail and Outlook support **one-click sign-in** (you authorize in the browser; no password to type). The app follows your system proxy in real time for both mail servers and AI endpoints by default; if the system proxy is unreliable, you can enter your own proxy address or turn the proxy off in Settings → General → Proxy.
+Outlook supports **one-click sign-in** (authorize in the browser; no password to type). Gmail signs in with a **16-character app password** (enable Google 2-Step Verification and generate one at [apppasswords](https://myaccount.google.com/apppasswords)—no 100-user unverified OAuth cap; previously authorized Gmail accounts keep working seamlessly). The app follows your system proxy in real time for both mail servers and AI endpoints by default; if the system proxy is unreliable, you can enter your own proxy address or turn the proxy off in Settings → General → Proxy.
 
 ### AI notes: know what an email wants before you open it
 

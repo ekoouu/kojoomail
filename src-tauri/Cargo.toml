@@ -1,6 +1,6 @@
 [package]
 name = "kojoomail"
-version = "0.3.8"
+version = "0.3.9"
 description = "Kojoo Mail - 多邮箱 + AI 的桌面邮件客户端"
 authors = ["Eko"]
 license = "AGPL-3.0-or-later"
@@ -35,6 +35,9 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "system-proxy"] }
 sha2 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 base64 = "0.22"
 getrandom = "0.3"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }

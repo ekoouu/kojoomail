@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { open as pickDir } from '@tauri-apps/plugin-dialog'
 import { ask } from '../lib/ask'
 import DOMPurify from 'dompurify'
 import { Icon } from '../icons'
 import { curRow, useApp } from '../store'
-import { api, errText, on, type MsgFull, type MsgLite } from '../lib/api'
+import { api, errText, on, type Att, type MsgFull, type MsgLite } from '../lib/api'
 import { addrText, fullTime, shortTime, size } from '../lib/format'
-import { Avatar, Empty, Kojoo, Loader, TipText, useMenu } from '../ui'
+import { Avatar, Empty, Kojoo, Loader, TipText, isTyping, useMenu } from '../ui'
 import { laterOptions, mailMenu } from './MailList'
 import { IS_WEBKIT, keyText } from '../lib/platform'
-import { L, EN, catLabel } from '../lib/i18n'
+import { L, EN, catLabel, plural } from '../lib/i18n'
+
+/** 仅允许位图图片内嵌灯箱预览（绝不内嵌 SVG，防 XSS） */
+const isRasterImage = (name: string) => /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(name)
 
 export default function Reader() {
   const s = useApp()
@@ -21,6 +25,11 @@ export default function Reader() {
   const after = at >= 0 ? s.thread.slice(at + 1) : []
   const inChain = at >= 0
   const activeRef = useRef<HTMLDivElement>(null)
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null)
+  const [savingAll, setSavingAll] = useState(false)
+  useEffect(() => {
+    setPreviewIdx(null)
+  }, [m?.id])
   useEffect(() => {
     if (inChain) activeRef.current?.scrollIntoView({ block: 'nearest' })
   }, [m?.id, inChain])
@@ -45,6 +54,22 @@ export default function Reader() {
   const acc = s.accounts.find((a) => a.id === m.accountId)
   const compose = (mode: 'reply' | 'replyAll' | 'forward') => s.openCompose(mode, m)
   const nav = (d: number) => { const n = s.items[idx + d]; if (n) s.select(n.id) }
+  const imageAtts = m.atts.filter((a) => isRasterImage(a.name))
+  const saveAll = async () => {
+    if (savingAll || !m.atts.length) return
+    setSavingAll(true)
+    try {
+      const picked = await pickDir({ directory: true, title: L('选择保存所有附件的文件夹', 'Choose folder for attachments') }).catch(() => null)
+      const dir = Array.isArray(picked) ? picked[0] : picked
+      if (!dir) return
+      const n = await api.saveAllAttachments(m.id, dir, m.atts.map((a) => a.idx))
+      s.toast(L(`已保存 ${n} 个附件到 ${dir}`, `Saved ${plural(n, '', 'attachment')} to ${dir}`), { ttl: 5000 })
+    } catch (e) {
+      s.toast(errText(e), { kind: 'err', ttl: 7000 })
+    } finally {
+      setSavingAll(false)
+    }
+  }
 
   return (
     <section className="reader" aria-label={L('阅读', 'Reading pane')}>
@@ -83,28 +108,124 @@ export default function Reader() {
 
         {m.atts.length > 0 && (
           <div className="att-row">
-            {m.atts.map((a) => (
-              <span key={a.idx} className="row" style={{ gap: 2 }}>
-                <button className="att sq" title={L('用默认程序打开', 'Open with default app')} onClick={async () => {
-                  try { await api.openAttachment(m.id, a.idx) } catch (e) { s.toast(errText(e), { kind: 'err', ttl: 8000 }) }
-                }}>
-                  <span className="ext">{(a.name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()}</span>
-                  <span className="truncate" style={{ maxWidth: 220 }}>{a.name}</span>
-                  <span className="num" style={{ color: 'var(--ter)' }}>{size(a.size)}</span>
-                </button>
-                <button className="tb" aria-label={L(`保存 ${a.name}`, `Save ${a.name}`)} data-tip={L('保存到「下载」', 'Save to Downloads')} onClick={async () => {
-                  try { const p = await api.saveAttachment(m.id, a.idx); s.toast(L(`已保存到 ${p}`, `Saved to ${p}`)) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
-                }}><Icon name="download" size={15} /></button>
-              </span>
-            ))}
+            {m.atts.map((a) => {
+              const img = isRasterImage(a.name)
+              return (
+                <span key={a.idx} className="row" style={{ gap: 2 }}>
+                  <button className="att sq" title={img ? L('预览图片', 'Preview image') : L('用默认程序打开', 'Open with default app')} onClick={async () => {
+                    if (img) { setPreviewIdx(a.idx); return }
+                    try { await api.openAttachment(m.id, a.idx) } catch (e) { s.toast(errText(e), { kind: 'err', ttl: 8000 }) }
+                  }}>
+                    <span className="ext">{img ? <Icon name="image" size={12} /> : (a.name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()}</span>
+                    <span className="truncate" style={{ maxWidth: 220 }}>{a.name}</span>
+                    <span className="num" style={{ color: 'var(--ter)' }}>{size(a.size)}</span>
+                  </button>
+                  <button className="tb" aria-label={L(`保存 ${a.name}`, `Save ${a.name}`)} data-tip={L('保存到「下载」', 'Save to Downloads')} onClick={async () => {
+                    try { const p = await api.saveAttachment(m.id, a.idx); s.toast(L(`已保存到 ${p}`, `Saved to ${p}`)) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+                  }}><Icon name="download" size={15} /></button>
+                </span>
+              )
+            })}
+            {m.atts.length > 1 && (
+              <button type="button" className="att save-all sq" disabled={savingAll} onClick={saveAll}>
+                <Icon name="download" size={13} />
+                {savingAll ? L('保存中…', 'Saving…') : L(`全部保存（${m.atts.length}）`, `Save all (${m.atts.length})`)}
+              </button>
+            )}
           </div>
         )}
         <MailBody m={m} key={m.id} />
         </div>
         {after.map((x) => <ThreadItem key={x.id} x={x} />)}
       </div>
+      {previewIdx !== null && imageAtts.length > 0 && (
+        <ImageLightbox msgId={m.id} items={imageAtts} attIdx={previewIdx} onChange={setPreviewIdx} onClose={() => setPreviewIdx(null)} />
+      )}
       {menu.node}
     </section>
+  )
+}
+
+/** 位图附件内置灯箱预览：支持上一张/下一张、缩放、Esc 关闭、外部打开与保存 */
+function ImageLightbox({ msgId, items, attIdx, onChange, onClose }: { msgId: number; items: Att[]; attIdx: number; onChange: (idx: number) => void; onClose: () => void }) {
+  const s = useApp()
+  const pos = Math.max(0, items.findIndex((a) => a.idx === attIdx))
+  const cur = items[pos]
+  const [url, setUrl] = useState('')
+  const [err, setErr] = useState('')
+  const [zoom, setZoom] = useState(1)
+
+  useEffect(() => {
+    let dead = false
+    setUrl('')
+    setErr('')
+    setZoom(1)
+    api.previewAttachment(msgId, cur.idx)
+      .then((res) => { if (!dead) setUrl(res.dataUrl) })
+      .catch((e) => { if (!dead) setErr(errText(e)) })
+    return () => { dead = true }
+  }, [msgId, cur.idx])
+
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); return }
+      if (e.ctrlKey || e.metaKey || e.altKey || isTyping(e)) return
+      if (e.key === 'ArrowLeft' && items.length > 1) { e.preventDefault(); e.stopPropagation(); onChange(items[(pos - 1 + items.length) % items.length].idx) }
+      else if (e.key === 'ArrowRight' && items.length > 1) { e.preventDefault(); e.stopPropagation(); onChange(items[(pos + 1) % items.length].idx) }
+      else if (e.key === '+' || e.key === '=') { e.preventDefault(); e.stopPropagation(); setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2))) }
+      else if (e.key === '-') { e.preventDefault(); e.stopPropagation(); setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2))) }
+      else if (e.key === '0') { e.preventDefault(); e.stopPropagation(); setZoom(1) }
+    }
+    window.addEventListener('keydown', h, true)
+    return () => window.removeEventListener('keydown', h, true)
+  }, [items, pos, onChange, onClose])
+
+  const step = (d: number) => onChange(items[(pos + d + items.length) % items.length].idx)
+  return (
+    <div className="lightbox" role="dialog" aria-modal="true" aria-label={cur.name} onClick={(e) => { if (e.target === e.currentTarget) onClose() }}>
+      <div className="lb-bar">
+        <span className="lb-name truncate">{cur.name}</span>
+        <span className="lb-meta">{size(cur.size)}{items.length > 1 ? ` · ${pos + 1} / ${items.length}` : ''}</span>
+        <span className="grow" />
+        <button type="button" className="tb" aria-label={L('缩小', 'Zoom out')} data-tip={L('缩小', 'Zoom out')} disabled={zoom <= 0.25} onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}><Icon name="minus" size={16} /></button>
+        <button type="button" className="tb" style={{ width: 'auto', padding: '0 6px', fontSize: 12 }} aria-label={L('重置缩放', 'Reset zoom')} onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+        <button type="button" className="tb" aria-label={L('放大', 'Zoom in')} data-tip={L('放大', 'Zoom in')} disabled={zoom >= 4} onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}><Icon name="plus" size={16} /></button>
+        <button type="button" className="tb" aria-label={L('用默认程序打开', 'Open with default app')} data-tip={L('用默认程序打开', 'Open with default app')} onClick={async () => {
+          try { await api.openAttachment(msgId, cur.idx) } catch (e) { s.toast(errText(e), { kind: 'err', ttl: 7000 }) }
+        }}><Icon name="external" size={16} /></button>
+        <button type="button" className="tb" aria-label={L('保存到「下载」', 'Save to Downloads')} data-tip={L('保存到「下载」', 'Save to Downloads')} onClick={async () => {
+          try { const p = await api.saveAttachment(msgId, cur.idx); s.toast(L(`已保存到 ${p}`, `Saved to ${p}`)) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+        }}><Icon name="download" size={16} /></button>
+        <button type="button" className="tb" aria-label={L('关闭', 'Close')} onClick={onClose}><Icon name="x" size={17} /></button>
+      </div>
+      <div className="lb-stage" onClick={(e) => { if (e.target === e.currentTarget) onClose() }}>
+        {err ? (
+          <div style={{ textAlign: 'center', maxWidth: 420 }}>
+            <div style={{ fontSize: 14, marginBottom: 12 }}>{err}</div>
+            <button type="button" className="btn sm sq" onClick={async () => {
+              try { await api.openAttachment(msgId, cur.idx) } catch (e) { s.toast(errText(e), { kind: 'err', ttl: 7000 }) }
+            }}>{L('用默认程序打开', 'Open with default app')}</button>
+          </div>
+        ) : !url ? (
+          <div className="row" style={{ gap: 8, color: 'rgba(255,255,255,.78)', fontSize: 13 }}><span className="spin" />{L('正在加载图片…', 'Loading image…')}</div>
+        ) : (
+          <img
+            src={url}
+            alt={cur.name}
+            style={{ transform: zoom === 1 ? undefined : `scale(${zoom})` }}
+            onDoubleClick={() => setZoom((z) => (z === 1 ? 2 : 1))}
+            onError={() => setErr(L('图片已损坏或格式无法内嵌显示，请用默认程序打开', "This image couldn't be rendered here. Open it with the default app instead."))}
+            draggable={false}
+          />
+        )}
+      </div>
+      {items.length > 1 && (
+        <>
+          <button type="button" className="lb-nav prev" aria-label={L('上一张', 'Previous image')} onClick={() => step(-1)}><Icon name="left" size={18} /></button>
+          <button type="button" className="lb-nav next" aria-label={L('下一张', 'Next image')} onClick={() => step(1)}><Icon name="right" size={18} /></button>
+        </>
+      )}
+    </div>
   )
 }
 
