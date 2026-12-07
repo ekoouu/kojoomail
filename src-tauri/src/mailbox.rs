@@ -47,6 +47,8 @@ pub enum Op {
     Append { role: &'static str, raw: Vec<u8> },
     SyncFolder { folder_id: i64 },
     SyncAll,
+    /// 账号的「历史邮件」范围改了，叫同步任务去补旧邮件
+    History,
 }
 
 impl Op {
@@ -62,6 +64,7 @@ impl Op {
             Op::Append { role, raw } => Op::Append { role, raw: raw.clone() },
             Op::SyncFolder { folder_id } => Op::SyncFolder { folder_id: *folder_id },
             Op::SyncAll => Op::SyncAll,
+            Op::History => Op::History,
         })
     }
 }
@@ -119,6 +122,19 @@ fn give_up(ctx: &Ctx, account_id: i64, op: Op) {
 /// p 是不是 base 这个文件夹本身，或者在它下面。delim 是服务器的层级分隔符，还不知道（空）时只认本身
 pub fn path_under(p: &str, base: &str, delim: &str) -> bool {
     p == base || (!delim.is_empty() && p.strip_prefix(base).is_some_and(|rest| rest.starts_with(delim)))
+}
+
+/// 服务器明确标了用途的文件夹（收件箱按名字、其余按 SPECIAL-USE 标记）；没标的返回空
+fn marked_role(path: &str, attrs: &[String]) -> &'static str {
+    if path.eq_ignore_ascii_case("INBOX") {
+        return "inbox";
+    }
+    for (attr, role) in [("sent", "sent"), ("drafts", "drafts"), ("trash", "trash"), ("junk", "junk"), ("archive", "archive"), ("all", "all"), ("flagged", "starred")] {
+        if attrs.iter().any(|a| a == attr) {
+            return role;
+        }
+    }
+    ""
 }
 
 /// 按名字认系统文件夹（服务器没标用途时用）
@@ -444,6 +460,10 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
                     rx: rx.take().unwrap(),
                     backlog: std::mem::take(&mut backlog),
                     skip_rules: false,
+                    inbox_next: None,
+                    backfill: false,
+                    backfill_q: None,
+                    last_peek: 0,
                 };
                 let r = w.serve(&wake, &stop).await;
                 if let Some(s) = w.s.take() {
@@ -504,6 +524,22 @@ struct SessionWorker {
     backlog: Backlog,
     /// Op::Move 同步目标文件夹时为真：本机移动带进来的信不跑邮件规则
     skip_rules: bool,
+    /// 上次同步收件箱时服务器报的 UIDNEXT；进 IDLE 前对一下，变了说明有新信没推过来（QQ 等声明支持 IDLE 却不推）
+    inbox_next: Option<u32>,
+    /// 还有没有旧邮件要补（完整同步后和收到 Op::History 时置真）
+    backfill: bool,
+    /// 正在往回补的那个文件夹
+    backfill_q: Option<Backfill>,
+    /// 补旧邮件期间上次看收件箱有没有新信的时间
+    last_peek: i64,
+}
+
+/// 正在往回补的那个文件夹。uids 是服务器上有、本机还没有的，从新到旧排，只存在内存里，断线重连后重新找
+struct Backfill {
+    folder: FolderRow,
+    want: i64,
+    uids: Vec<u32>,
+    batches: u32,
 }
 
 #[derive(Clone)]
@@ -582,6 +618,20 @@ impl SessionWorker {
                 self.full_sync().await?;
                 continue;
             }
+            if self.backfill_step().await? {
+                // 补旧邮件期间没在 IDLE 上等新信：每分钟顺带问一次收件箱的 UIDNEXT，变了就照来新信那样拉。
+                // 这不是定时轮询：只在补旧邮件那几分钟里看，补完回到 IDLE
+                if now() - self.last_peek > 60 {
+                    self.last_peek = now();
+                    if let Some(inbox) = self.folder_by_role("inbox") {
+                        if self.uid_next(&inbox.path).await? != self.inbox_next {
+                            self.sync_folder(&inbox, true).await?;
+                            self.after_inbox_sync().await;
+                        }
+                    }
+                }
+                continue;
+            }
             set_status(&self.ctx, self.cfg.id, |s| { s.state = "idle".into(); s.error.clear(); s.error_kind.clear(); s.last_ok = now(); });
             // 然后在收件箱上等新邮件 / 新操作 / 停止
             let woke = self.wait(wake, stop).await?;
@@ -617,7 +667,13 @@ impl SessionWorker {
             return Ok(Wake::NewMail);
         }
         let inbox = self.folder_by_role("inbox").map(|f| f.path).unwrap_or_else(|| "INBOX".into());
-        self.select(&inbox).await?;
+        let mb = self.select(&inbox).await?;
+        // 服务器声明支持 IDLE 却不推（QQ 等）：这次选中收件箱顺带拿到的 UIDNEXT 和上次同步时不一样，就是有新信，不等推送直接去拉
+        if let (Some(a), Some(b)) = (mb.uid_next, self.inbox_next) {
+            if a != b {
+                return Ok(Wake::NewMail);
+            }
+        }
         let session = self.s.take().expect("session");
         let mut handle = session.idle();
         if let Err(e) = handle.init().await {
@@ -682,9 +738,14 @@ impl SessionWorker {
         let gmail = self.cfg.host.contains("gmail") || self.cfg.provider == "gmail";
         let mut seen_roles = HashSet::new();
         let mut rows = vec![];
+        let attrs_of = |n: &async_imap::types::Name| -> Vec<String> { n.attributes().iter().map(|a| format!("{a:?}").to_lowercase()).collect() };
+        let skip = |attrs: &[String]| attrs.iter().any(|a| a.contains("noselect") || a.contains("nonexistent"));
+        // 服务器明确标了用途的先占住：不然用户自己建的、名字叫 Trash / Deleted 的普通文件夹排在前面时，
+        // 会按名字被当成「已删除」，点「清空」清掉的是它
+        let marked: HashSet<&'static str> = names.iter().filter(|n| !skip(&attrs_of(n))).map(|n| marked_role(n.name(), &attrs_of(n))).filter(|r| !r.is_empty()).collect();
         for n in &names {
-            let attrs: Vec<String> = n.attributes().iter().map(|a| format!("{a:?}").to_lowercase()).collect();
-            if attrs.iter().any(|a| a.contains("noselect") || a.contains("nonexistent")) {
+            let attrs = attrs_of(n);
+            if skip(&attrs) {
                 continue;
             }
             let path = n.name().to_string();
@@ -692,27 +753,12 @@ impl SessionWorker {
             let decoded = text::decode_mutf7(&path);
             let leaf = decoded.rsplit(delim).next().unwrap_or(&decoded).to_string();
             let lower = decoded.to_lowercase();
-            let mut role = if path.eq_ignore_ascii_case("INBOX") {
-                "inbox"
-            } else if attrs.iter().any(|a| a == "sent") {
-                "sent"
-            } else if attrs.iter().any(|a| a == "drafts") {
-                "drafts"
-            } else if attrs.iter().any(|a| a == "trash") {
-                "trash"
-            } else if attrs.iter().any(|a| a == "junk") {
-                "junk"
-            } else if attrs.iter().any(|a| a == "archive") {
-                "archive"
-            } else if attrs.iter().any(|a| a == "all") {
-                "all"
-            } else if attrs.iter().any(|a| a == "flagged") {
-                "starred"
-            } else {
-                ""
-            };
+            let mut role = marked_role(&path, &attrs);
             if role.is_empty() {
-                role = role_of_leaf(&leaf);
+                let guess = role_of_leaf(&leaf);
+                if !marked.contains(guess) {
+                    role = guess;
+                }
             }
             if gmail && lower.contains("[gmail]/important") {
                 continue; // Gmail 的「重要」是视图，不同步
@@ -782,12 +828,16 @@ impl SessionWorker {
         }
         set_status(&self.ctx, self.cfg.id, |s| { s.progress_done = total; s.progress_total = total; });
         self.last_full = now();
+        self.backfill = true;
         Ok(())
     }
 
     /// 同步一个文件夹：新邮件头 + 已有邮件的已读/星标/删除变化
     async fn sync_folder(&mut self, f: &FolderRow, notify_new: bool) -> Result<()> {
         let mb = self.select(&f.path).await?;
+        if f.role == "inbox" {
+            self.inbox_next = mb.uid_next;
+        }
         let uv = mb.uid_validity.unwrap_or(0) as i64;
         let rebuilt = f.uidvalidity != 0 && uv != 0 && f.uidvalidity != uv;
         // 第一次同步这个文件夹（不是「本地刚好清空了」）才算首次，首次不发提醒
@@ -803,11 +853,17 @@ impl SessionWorker {
                 };
                 crate::applog::warn(&format!("文件夹（{}）被服务器重建：UIDVALIDITY {} → {}，本地 {} 封作废重拉", f.role, f.uidvalidity, uv, ids.len()));
                 st.delete_messages(&ids)?;
+                // 整批重拉只拉最近 60 天：已补到的历史范围也作废，之后按账号设置重新往回补
+                st.conn.execute("UPDATE folders SET hist=60 WHERE id=?", [f.id])?;
             }
             st.conn.execute("UPDATE folders SET uidvalidity=? WHERE id=?", params![uv, f.id])?;
             // uid<0 是刚挪进来、还没对上服务器 UID 的占位，不算
             st.conn.query_row("SELECT COUNT(*), IFNULL(MAX(uid),0), IFNULL(MIN(uid),0) FROM messages WHERE folder_id=? AND uid>0", [f.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         };
+        // 正在补这个文件夹的旧邮件：清单里的 UID 是重建前的，作废
+        if rebuilt && self.backfill_q.as_ref().is_some_and(|q| q.folder.id == f.id) {
+            self.backfill_q = None;
+        }
 
         // 1. 新邮件
         let new_uids: Vec<u32> = if mb.exists == 0 {
@@ -825,8 +881,128 @@ impl SessionWorker {
             v.sort_unstable_by(|a, b| b.cmp(a));
             v
         };
+        // 新邮件头是从新到旧一批批（150 封）写进库的。拉到一半断线的话，重连后只会找比本机最新一封更新的，
+        // 没拉到的那些更早的就再也补不回来。所以要拉不止一批时，先把这个文件夹标成「待核对」（hist=1），全拉完再改回原值；
+        // 中途断了它就留着 1，`backfill_step` 会按账号的历史邮件范围回头把缺的补上
+        let many = new_uids.len() > 150;
+        let hist0: i64 = if many {
+            let st = self.ctx.store.lock().unwrap();
+            let h = st.conn.query_row("SELECT hist FROM folders WHERE id=?", [f.id], |r| r.get(0)).unwrap_or(60);
+            st.conn.execute("UPDATE folders SET hist=1 WHERE id=?", [f.id])?;
+            h
+        } else {
+            0
+        };
+        let inserted = self.fetch_heads(f, &new_uids).await?;
+        if many {
+            let st = self.ctx.store.lock().unwrap();
+            st.conn.execute("UPDATE folders SET hist=? WHERE id=? AND hist=1", params![hist0, f.id])?;
+        }
+
+        // 2. 已有邮件的标记变化和删除（只看本地已有范围）。先把排队的标记推上去，免得刚标的已读被旧状态盖回去
+        if local_count > 0 {
+            self.quick_ops().await?;
+            let gen0 = crate::FLAG_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            if self.selected != f.path {
+                self.select(&f.path).await?;
+            }
+            let fetches: Vec<async_imap::types::Fetch> = self.sess().uid_fetch(format!("{}:{}", local_min, local_max), "(UID FLAGS)").await?.try_collect().await?;
+            let mut server: HashMap<u32, (bool, bool, bool)> = HashMap::new();
+            for ft in &fetches {
+                let Some(uid) = ft.uid else { continue };
+                let mut t = (false, false, false);
+                for fl in ft.flags() {
+                    match fl {
+                        async_imap::types::Flag::Seen => t.0 = true,
+                        async_imap::types::Flag::Flagged => t.1 = true,
+                        async_imap::types::Flag::Answered => t.2 = true,
+                        _ => {}
+                    }
+                }
+                server.insert(uid, t);
+            }
+            // 标记清单里没有的本机邮件先记下来，不当场删（锁不能跨下面的 await）
+            let missing: Vec<(i64, u32)> = {
+                let st = self.ctx.store.lock().unwrap();
+                let locals: Vec<(i64, u32, bool, bool, bool)> = {
+                    let mut q = st.conn.prepare("SELECT id, uid, seen, flagged, answered FROM messages WHERE folder_id=? AND uid BETWEEN ? AND ?")?;
+                    let v = q
+                        .query_map(params![f.id, local_min, local_max], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                        .filter_map(|x| x.ok())
+                        .collect();
+                    v
+                };
+                let mut missing: Vec<(i64, u32)> = vec![];
+                // 拿服务器标记期间用户在本地标过（比如一键已读）：这轮不覆盖标记，等排队的操作推上去后下轮再对
+                let flags_fresh = crate::FLAG_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0;
+                let tx = st.conn.unchecked_transaction()?;
+                for (id, uid, seen, flagged, answered) in locals {
+                    match server.get(&uid) {
+                        None => missing.push((id, uid)),
+                        Some(&(s2, f2, a2)) if flags_fresh && (s2, f2, a2) != (seen, flagged, answered) => {
+                            tx.execute("UPDATE messages SET seen=?, flagged=?, answered=? WHERE id=?", params![s2, f2, a2, id])?;
+                        }
+                        _ => {}
+                    }
+                }
+                tx.commit()?;
+                missing
+            };
+            // 删之前按编号搜索再问服务器一遍（issue #26：标记清单回得不全时整批误删）；两次对不上这一轮一封都不删
+            if !missing.is_empty() {
+                let uids: Vec<u32> = missing.iter().map(|x| x.1).collect();
+                let mut still: HashSet<u32> = HashSet::new();
+                for set in uid_sets(&uids) {
+                    still.extend(self.sess().uid_search(format!("UID {}", set)).await?);
+                }
+                match confirmed_gone(&missing, &still) {
+                    Some(gone) => {
+                        self.ctx.store.lock().unwrap().delete_messages(&gone)?;
+                    }
+                    None => {
+                        let n = missing.iter().filter(|x| still.contains(&x.1)).count();
+                        crate::applog::warn(&format!(
+                            "文件夹（{}）对账：服务器回的标记清单里少了 {} 封，但按编号搜索其中 {} 封还在，这一轮不删，下一轮再对",
+                            f.role,
+                            missing.len(),
+                            n
+                        ));
+                    }
+                }
+            }
+        }
+        // 邮件规则只对收件箱里这次新到的信跑一次；首次同步、服务器重建文件夹后整批重拉的、本机移动带进来的都不算
+        let mut quiet = HashSet::new();
+        if f.role == "inbox" && !initial && !rebuilt && !self.skip_rules && !inserted.is_empty() {
+            let ids: Vec<i64> = inserted.iter().map(|x| x.0).collect();
+            let (ops, q) = crate::rules::run(&self.ctx, self.cfg.id, f.id, &f.path, &ids);
+            for op in ops {
+                self.backlog.push_back((op, 0));
+            }
+            quiet = q;
+        }
+        {
+            let st = self.ctx.store.lock().unwrap();
+            st.conn.execute("UPDATE folders SET last_sync=? WHERE id=?", params![now(), f.id])?;
+            st.refresh_counts(self.cfg.id)?;
+        }
+        let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": f.id }));
+
+        // 3. 新邮件提醒（首次同步不提醒；未读、两天内的才算）
+        if notify_new && !initial {
+            let fresh: Vec<i64> = inserted.iter().filter(|(id, seen, _, date)| !seen && now() - date < 2 * 86400 && !quiet.contains(id)).map(|x| x.0).collect();
+            if !fresh.is_empty() {
+                let _ = self.ctx.newmail_tx.send(fresh);
+            }
+        }
+        Ok(())
+    }
+
+    /// 按 UID 分批（每批 150 封）取邮件头写进库，返回这次新插入的 (id, 已读, 通知类, 日期)。
+    /// 本机刚挪进来的占位按 Message-ID 对上，不算新插入
+    async fn fetch_heads(&mut self, f: &FolderRow, uids: &[u32]) -> Result<Vec<(i64, bool, bool, i64)>> {
         let mut inserted = vec![];
-        for chunk in new_uids.chunks(150) {
+        for chunk in uids.chunks(150) {
             let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
             let fetches: Vec<async_imap::types::Fetch> = self
                 .sess()
@@ -880,79 +1056,111 @@ impl SessionWorker {
             }
             tx.commit()?;
         }
+        Ok(inserted)
+    }
 
-        // 2. 已有邮件的标记变化和删除（只看本地已有范围）。先把排队的标记推上去，免得刚标的已读被旧状态盖回去
-        if local_count > 0 {
-            self.quick_ops().await?;
-            let gen0 = crate::FLAG_GEN.load(std::sync::atomic::Ordering::SeqCst);
-            if self.selected != f.path {
-                self.select(&f.path).await?;
-            }
-            let fetches: Vec<async_imap::types::Fetch> = self.sess().uid_fetch(format!("{}:{}", local_min, local_max), "(UID FLAGS)").await?.try_collect().await?;
-            let mut server: HashMap<u32, (bool, bool, bool)> = HashMap::new();
-            for ft in &fetches {
-                let Some(uid) = ft.uid else { continue };
-                let mut t = (false, false, false);
-                for fl in ft.flags() {
-                    match fl {
-                        async_imap::types::Flag::Seen => t.0 = true,
-                        async_imap::types::Flag::Flagged => t.1 = true,
-                        async_imap::types::Flag::Answered => t.2 = true,
-                        _ => {}
-                    }
-                }
-                server.insert(uid, t);
-            }
+    /// 往回补旧邮件（账号的「历史邮件」范围设得比 60 天长时）。返回 true = 这一轮做了事，主循环应 continue。
+    /// 一次只做一批（150 封），做完回主循环，用户操作和到点的完整同步都能插进来；
+    /// 只取邮件头，不发提醒、不跑规则、不进 AI 队列
+    async fn backfill_step(&mut self) -> Result<bool> {
+        if !self.backfill {
+            return Ok(false);
+        }
+        // 每次都从库里重新读设置：用户可能刚改过范围
+        let want: Option<i64> = {
             let st = self.ctx.store.lock().unwrap();
-            let locals: Vec<(i64, u32, bool, bool, bool)> = {
-                let mut q = st.conn.prepare("SELECT id, uid, seen, flagged, answered FROM messages WHERE folder_id=? AND uid BETWEEN ? AND ?")?;
-                let v = q
-                    .query_map(params![f.id, local_min, local_max], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-                    .filter_map(|x| x.ok())
-                    .collect();
+            st.conn.query_row("SELECT history FROM accounts WHERE id=?", [self.cfg.id], |r| r.get(0)).ok()
+        };
+        let Some(want) = want else {
+            // 账号刚被删
+            self.backfill = false;
+            self.backfill_q = None;
+            return Ok(false);
+        };
+        if self.backfill_q.as_ref().is_some_and(|q| q.want != want) {
+            self.backfill_q = None;
+        }
+        if self.backfill_q.is_none() {
+            // 找下一个没补够的文件夹（同步过的才补）
+            let next: Option<FolderRow> = {
+                let st = self.ctx.store.lock().unwrap();
+                st.conn
+                    .query_row(
+                        "SELECT id, path, role, uidvalidity, last_sync FROM folders WHERE account_id=?1 AND last_sync>0 AND hist<>0 AND (?2=0 OR hist<?2)
+                         ORDER BY CASE role WHEN 'inbox' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END, id LIMIT 1",
+                        params![self.cfg.id, want],
+                        |r| Ok(FolderRow { id: r.get(0)?, path: r.get(1)?, role: r.get(2)?, uidvalidity: r.get(3)?, last_sync: r.get(4)? }),
+                    )
+                    .ok()
+            };
+            let Some(f) = next else {
+                self.backfill = false;
+                return Ok(false);
+            };
+            set_status(&self.ctx, self.cfg.id, |s| s.state = "syncing".into());
+            let mb = self.select(&f.path).await?;
+            if mb.uid_validity.unwrap_or(0) as i64 != f.uidvalidity {
+                // 服务器重建了这个文件夹：留给完整同步处理
+                self.backfill = false;
+                return Ok(false);
+            }
+            let found: HashSet<u32> = if want == 0 {
+                self.sess().uid_search("ALL").await?
+            } else {
+                let since = chrono::Utc::now() - chrono::Duration::days(want);
+                let q = format!("SINCE {}", since.format("%d-%b-%Y"));
+                self.sess().uid_search(&q).await?
+            };
+            let local: HashSet<u32> = {
+                let st = self.ctx.store.lock().unwrap();
+                let mut q = st.conn.prepare("SELECT uid FROM messages WHERE folder_id=? AND uid>0")?;
+                let v = q.query_map([f.id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
                 v
             };
-            let mut gone = vec![];
-            // 拿服务器标记期间用户在本地标过（比如一键已读）：这轮不覆盖标记，等排队的操作推上去后下轮再对
-            let flags_fresh = crate::FLAG_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0;
-            let tx = st.conn.unchecked_transaction()?;
-            for (id, uid, seen, flagged, answered) in locals {
-                match server.get(&uid) {
-                    None => gone.push(id),
-                    Some(&(s2, f2, a2)) if flags_fresh && (s2, f2, a2) != (seen, flagged, answered) => {
-                        tx.execute("UPDATE messages SET seen=?, flagged=?, answered=? WHERE id=?", params![s2, f2, a2, id])?;
-                    }
-                    _ => {}
-                }
+            // 只补比本机最新一封更早的：搜索前一刻刚到的新信留给正常同步，照常提醒、跑规则
+            let top = local.iter().max().copied();
+            let mut uids: Vec<u32> = found.into_iter().filter(|u| !local.contains(u) && top.is_none_or(|t| *u < t)).collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            if !uids.is_empty() {
+                let name = text::decode_mutf7(&f.path);
+                let n = uids.len();
+                log_line(&self.ctx, self.cfg.id, tr!("正在补「{name}」里更早的邮件，共 {n} 封", "Downloading older mail in \"{name}\": {n} emails"));
             }
-            tx.commit()?;
-            st.delete_messages(&gone)?;
+            self.backfill_q = Some(Backfill { folder: f, want, uids, batches: 0 });
         }
-        // 邮件规则只对收件箱里这次新到的信跑一次；首次同步、服务器重建文件夹后整批重拉的、本机移动带进来的都不算
-        let mut quiet = HashSet::new();
-        if f.role == "inbox" && !initial && !rebuilt && !self.skip_rules && !inserted.is_empty() {
-            let ids: Vec<i64> = inserted.iter().map(|x| x.0).collect();
-            let (ops, q) = crate::rules::run(&self.ctx, self.cfg.id, f.id, &f.path, &ids);
-            for op in ops {
-                self.backlog.push_back((op, 0));
+        let Some(mut q) = self.backfill_q.take() else { return Ok(false) };
+        if q.uids.is_empty() {
+            // 这个文件夹补完了：记下补到的范围，下次查询就不再选它
+            {
+                let st = self.ctx.store.lock().unwrap();
+                st.conn.execute("UPDATE folders SET hist=? WHERE id=?", params![q.want, q.folder.id])?;
+                st.refresh_counts(self.cfg.id)?;
             }
-            quiet = q;
+            let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": q.folder.id }));
+            return Ok(true);
         }
-        {
-            let st = self.ctx.store.lock().unwrap();
-            st.conn.execute("UPDATE folders SET last_sync=? WHERE id=?", params![now(), f.id])?;
-            st.refresh_counts(self.cfg.id)?;
-        }
-        let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": f.id }));
-
-        // 3. 新邮件提醒（首次同步不提醒；未读、两天内的才算）
-        if notify_new && !initial {
-            let fresh: Vec<i64> = inserted.iter().filter(|(id, seen, _, date)| !seen && now() - date < 2 * 86400 && !quiet.contains(id)).map(|x| x.0).collect();
-            if !fresh.is_empty() {
-                let _ = self.ctx.newmail_tx.send(fresh);
+        let n = q.uids.len().min(150);
+        let batch: Vec<u32> = q.uids.drain(..n).collect();
+        if self.selected != q.folder.path {
+            let mb = self.select(&q.folder.path).await?;
+            if mb.uid_validity.unwrap_or(0) as i64 != q.folder.uidvalidity {
+                // 服务器重建了这个文件夹：清单作废，留给完整同步处理
+                self.backfill = false;
+                return Ok(false);
             }
         }
-        Ok(())
+        // 返回值故意不用：补下来的旧邮件不发新邮件提醒（newmail_tx）、不跑邮件规则，别把它接上去
+        self.fetch_heads(&q.folder, &batch).await?;
+        q.batches += 1;
+        if q.batches % 10 == 0 {
+            {
+                let st = self.ctx.store.lock().unwrap();
+                st.refresh_counts(self.cfg.id)?;
+            }
+            let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": q.folder.id }));
+        }
+        self.backfill_q = Some(q);
+        Ok(true)
     }
 
     /// 收件箱同步后：预取最新几十封的正文（预览和 AI 要用）
@@ -1011,7 +1219,17 @@ impl SessionWorker {
                 if uids.is_empty() {
                     return Ok(());
                 }
-                self.select(&path).await?;
+                match self.select(&path).await {
+                    Ok(_) => {}
+                    // 服务器明确拒绝打开这个文件夹（NO）：离线时标的，之后文件夹在别处被删了 / 改名了，或者只剩个不能打开的空壳。
+                    // 这个标记没地方做了，丢掉（连接本身是好的）。当成出错会断线重连，重连后完整同步里又先做它（quick_ops 不限次数），
+                    // 这个账号就一直收不了信。服务器只是一时拒绝的话，丢掉的这次标记下次对账会按服务器的状态改回去，不会坏别的
+                    Err(e) if matches!(e.downcast_ref::<async_imap::error::Error>(), Some(async_imap::error::Error::No(_))) => {
+                        crate::applog::warn(&format!("标记已读 / 星标时服务器不让打开这个文件夹，放弃这次标记：{e}"));
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
                 let q = format!("{}FLAGS.SILENT ({})", if add { "+" } else { "-" }, flag);
                 for set in uid_sets(&uids) {
                     let _: Vec<_> = self.sess().uid_store(&set, &q).await?.try_collect().await?;
@@ -1213,14 +1431,18 @@ impl SessionWorker {
                         r?;
                     }
                 }
-                let st = self.ctx.store.lock().unwrap();
-                let left: Vec<i64> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| st.conn.query_row("SELECT uid<0 FROM messages WHERE id=?", [id], |r| r.get::<_, bool>(0)).unwrap_or(false))
-                    .collect();
-                // 新副本的 UID 一定比本地已有的大，上面的同步已经把它当新邮件拉下来了，占位删掉即可
+                // 还没对上的占位：目标文件夹本机是空的时，上面的同步只拉最近 60 天，移进去的是更早的信就拉不到。
+                // 这时去服务器上把编号最大的那几封的邮件头取回来对一遍，对上了正文、AI 批注、待办都留着
+                if !self.placeholders_left(&ids).is_empty() {
+                    if let Some(f) = self.folder_id_by_path(&to).and_then(|fid| self.folder_by_id(fid)) {
+                        // 按这次移动的总数取：一起移的近期邮件已经被同步拉到了，它们的编号可能比旧信的还大
+                        self.adopt_moved(&f, uids.len()).await?;
+                    }
+                }
+                let left = self.placeholders_left(&ids);
+                // 还对不上的（没有 Message-ID 的）：新副本已经被上面的同步当新邮件拉下来了，占位删掉即可
                 if !left.is_empty() {
+                    let st = self.ctx.store.lock().unwrap();
                     st.delete_messages(&left)?;
                     st.refresh_counts(self.cfg.id)?;
                 }
@@ -1283,7 +1505,10 @@ impl SessionWorker {
                 if let Some(f) = self.folder_by_role(role) {
                     let flags = if role == "drafts" { "(\\Seen \\Draft)" } else { "(\\Seen)" };
                     self.sess().append(&f.path, Some(flags), None, &raw).await?;
-                    self.sync_folder(&f, false).await?;
+                    // 已经存上了：后面的同步出错不能算这个操作失败，否则重连后会再存一份。连接真断了的话下一个操作会发现
+                    if let Err(e) = self.sync_folder(&f, false).await {
+                        crate::applog::warn(&format!("已存到「{role}」，随后的同步没成功，稍后会再同步：{e}"));
+                    }
                 }
             }
             Op::SyncFolder { folder_id } => {
@@ -1295,6 +1520,7 @@ impl SessionWorker {
                 self.sync_folder_list().await?;
                 self.full_sync().await?;
             }
+            Op::History => self.backfill = true,
         }
         Ok(())
     }
@@ -1322,6 +1548,37 @@ impl SessionWorker {
             let _: Vec<_> = self.sess().uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
         }
         r?;
+        Ok(())
+    }
+
+    /// 这批本机邮件里还是占位（uid<0，没对上服务器编号）的
+    fn placeholders_left(&self, ids: &[i64]) -> Vec<i64> {
+        let st = self.ctx.store.lock().unwrap();
+        ids.iter().copied().filter(|id| st.conn.query_row("SELECT uid<0 FROM messages WHERE id=?", [id], |r| r.get::<_, bool>(0)).unwrap_or(false)).collect()
+    }
+
+    /// 这次往 f 移了 n 封，有的没被同步拉到：刚移进来的副本编号一定是这个文件夹里最大的那 n 个，取其中本机还没有的，
+    /// 拉邮件头（`fetch_heads` 按 Message-ID 把占位对上）。返回值不用：移进来的信不提醒、不跑规则
+    async fn adopt_moved(&mut self, f: &FolderRow, n: usize) -> Result<()> {
+        if self.selected != f.path {
+            self.select(&f.path).await?;
+        }
+        let mut all: Vec<u32> = self.sess().uid_search("ALL").await?.into_iter().collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.truncate(n);
+        let local: HashSet<u32> = {
+            let st = self.ctx.store.lock().unwrap();
+            let mut q = st.conn.prepare("SELECT uid FROM messages WHERE folder_id=? AND uid>0")?;
+            let v = q.query_map([f.id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+            v
+        };
+        let want: Vec<u32> = all.into_iter().filter(|u| !local.contains(u)).collect();
+        if want.is_empty() {
+            return Ok(());
+        }
+        self.fetch_heads(f, &want).await?;
+        self.ctx.store.lock().unwrap().refresh_counts(self.cfg.id)?;
+        let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": f.id }));
         Ok(())
     }
 
@@ -1355,6 +1612,16 @@ fn uid_sets(uids: &[u32]) -> Vec<String> {
         .chunks(400)
         .map(|c| c.iter().map(|(a, b)| if a == b { a.to_string() } else { format!("{a}:{b}") }).collect::<Vec<_>>().join(","))
         .collect()
+}
+
+/// 对账时决定哪些本机邮件真的可以删（issue #26：服务器回的标记清单不全时，本机邮件曾被整批误删、且补不回来）。
+/// `missing` 是标记清单里没有的（本机邮件 id, uid），`still` 是随后按编号搜索时服务器说还在的 uid。
+/// 两次回答有任何一封对不上就返回 None：这一轮一封都不删，下一轮再对；全对得上才返回要删的 id
+fn confirmed_gone(missing: &[(i64, u32)], still: &HashSet<u32>) -> Option<Vec<i64>> {
+    if missing.iter().any(|(_, uid)| still.contains(uid)) {
+        return None;
+    }
+    Some(missing.iter().map(|(id, _)| *id).collect())
 }
 
 pub fn store_body(ctx: &Ctx, msg_id: i64, raw: &[u8]) -> Result<()> {
@@ -1403,5 +1670,53 @@ mod uid_set_tests {
         // 连续的 5000 个只要一段
         let dense: Vec<u32> = (1..=5000).collect();
         assert_eq!(uid_sets(&dense), vec!["1:5000"]);
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::confirmed_gone;
+    use std::collections::HashSet;
+
+    /// 服务器回了空的标记清单，但按编号搜索 3 封都还在：一封都不删
+    #[test]
+    fn empty_flag_list_deletes_nothing() {
+        let missing = vec![(1, 101), (2, 102), (3, 103)];
+        let still: HashSet<u32> = [101, 102, 103].into_iter().collect();
+        assert_eq!(confirmed_gone(&missing, &still), None);
+    }
+
+    /// 回了一半清单：少的两封里有一封搜得到，两次对不上，这一轮不删
+    #[test]
+    fn partial_flag_list_deletes_nothing() {
+        let missing = vec![(7, 201), (8, 202)];
+        let still: HashSet<u32> = [202].into_iter().collect();
+        assert_eq!(confirmed_gone(&missing, &still), None);
+    }
+
+    /// 服务器上确实删了：搜不到（或只搜到不相干的编号），照删
+    #[test]
+    fn really_deleted_are_removed() {
+        let missing = vec![(11, 301), (12, 305)];
+        assert_eq!(confirmed_gone(&missing, &HashSet::new()), Some(vec![11, 12]));
+        let other: HashSet<u32> = [302, 999].into_iter().collect();
+        assert_eq!(confirmed_gone(&missing, &other), Some(vec![11, 12]));
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::{marked_role, role_of_leaf};
+
+    /// 服务器标了用途的按标记认；没标的返回空，留给按名字猜
+    #[test]
+    fn marked_roles_come_from_server_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(marked_role("INBOX", &a(&[])), "inbox");
+        assert_eq!(marked_role("[Gmail]/Bin", &a(&["hasnochildren", "trash"])), "trash");
+        // 用户自己建的、名字叫 Deleted 的普通文件夹：服务器没标，按标记不认；名字会猜成「已删除」，
+        // 所以同步文件夹清单时，已经有带标记的「已删除」就不能再让它按名字占这个位置
+        assert_eq!(marked_role("Deleted", &a(&["hasnochildren"])), "");
+        assert_eq!(role_of_leaf("Deleted"), "trash");
     }
 }

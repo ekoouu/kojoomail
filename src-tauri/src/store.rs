@@ -271,7 +271,24 @@ pub(crate) fn v8_draft_sig(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     )
 }
 
-const MIGRATIONS: &[Step] = &[v2_translations, v3_threads, v4_rules, v5_invoices, v6_invoice_projects, v7_folder_delim, v8_draft_sig];
+/// 数据版本 9：每个账号可选下载多久的历史邮件（issue #25）。
+/// `accounts.history` = 这个账号下载多久的历史邮件，单位天：60 / 180 / 365，0 = 全部。
+/// `folders.hist` = 这个文件夹已经补到的范围，同样的取值；补完一个范围才改；1 = 升级后待重新核对（数据版本 10）
+pub(crate) fn v9_history(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE accounts ADD COLUMN history INTEGER NOT NULL DEFAULT 60;
+         ALTER TABLE folders ADD COLUMN hist INTEGER NOT NULL DEFAULT 60;",
+    )
+}
+
+/// 数据版本 10（issue #26）：以前对账会把本机邮件误删，且删完补不回来。
+/// 把同步过的文件夹的已补范围标成 1（= 还没核对过）：mailbox.rs 的 `backfill_step` 选的是 hist<>0 且 hist 小于账号设置范围的文件夹，
+/// 所以每个文件夹会按账号的历史邮件范围重新搜一次、只补本机缺的，补完 hist 写回账号的范围；不提醒、不跑规则、不进 AI
+pub(crate) fn v10_recheck_recent(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch("UPDATE folders SET hist=1 WHERE last_sync>0")
+}
+
+const MIGRATIONS: &[Step] = &[v2_translations, v3_threads, v4_rules, v5_invoices, v6_invoice_projects, v7_folder_delim, v8_draft_sig, v9_history, v10_recheck_recent];
 /// 当前代码对应的数据版本
 pub const LATEST: i64 = MIGRATIONS.len() as i64 + 1;
 
@@ -510,6 +527,22 @@ mod migrate_tests {
         assert_eq!(got[3], (4, 1, "这个账号没签名".into(), String::new()));
         assert_eq!(got[4], (5, 1, String::new(), String::new()));
         assert_eq!(got[5], (6, 1, "没有账号的草稿".into(), String::new()));
+    }
+
+    /// 数据版本 10：同步过的文件夹标成待重新核对（hist=1），没同步过的不动
+    #[test]
+    fn v10_marks_synced_folders_for_recheck() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE folders(id INTEGER PRIMARY KEY, last_sync INTEGER NOT NULL DEFAULT 0, hist INTEGER NOT NULL DEFAULT 60);
+             INSERT INTO folders VALUES (1, 1700000000, 60), (2, 1700000000, 0), (3, 0, 60);",
+        )
+        .unwrap();
+        let tx = c.transaction().unwrap();
+        v10_recheck_recent(&tx).unwrap();
+        tx.commit().unwrap();
+        let got: Vec<(i64, i64)> = c.prepare("SELECT id, hist FROM folders ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
+        assert_eq!(got, vec![(1, 1), (2, 1), (3, 60)]);
     }
 
     fn tmp(name: &str) -> PathBuf {

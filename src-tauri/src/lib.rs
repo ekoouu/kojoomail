@@ -552,6 +552,8 @@ pub fn run() {
             commands::invoice_sync,
             commands::invoice_open,
             commands::invoice_export,
+            commands::export_mail,
+            commands::export_cancel,
             commands::invoice_project_save,
             commands::invoice_project_delete,
             commands::invoice_project_item,

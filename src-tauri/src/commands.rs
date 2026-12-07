@@ -45,6 +45,8 @@ pub struct AccountOut {
     focus: Vec<String>,
     /// full | classify
     ai_level: String,
+    /// 下载多久的历史邮件，天；0 = 全部
+    history: i64,
 }
 
 /// AI 分类名（和 ai.rs 的提示词一致）；常用分类只能从这里选
@@ -195,7 +197,7 @@ fn accounts(ctx: &Ctx) -> Res<Vec<AccountOut>> {
     let st = ctx.store.lock().unwrap();
     let mut q = st
         .conn
-        .prepare("SELECT id, email, display_name, label, color, provider, imap_host, imap_port, smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, auth, focus, ai_level FROM accounts ORDER BY sort, id")
+        .prepare("SELECT id, email, display_name, label, color, provider, imap_host, imap_port, smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, auth, focus, ai_level, history FROM accounts ORDER BY sort, id")
         .map_err(e)?;
     let v = q
         .query_map([], |r| {
@@ -217,6 +219,7 @@ fn accounts(ctx: &Ctx) -> Res<Vec<AccountOut>> {
                 auth: r.get(14)?,
                 focus: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
                 ai_level: r.get(16)?,
+                history: r.get(17)?,
             })
         })
         .map_err(e)?
@@ -1035,7 +1038,13 @@ pub async fn empty_folder(ctx: State<'_, Arc<Ctx>>, folder_id: i64) -> Res<u64> 
         if role != "trash" && role != "junk" {
             return Err(crate::i18n::t("只能清空「已删除」和「垃圾邮件」", "Only Trash and Junk can be emptied").into());
         }
-        // moving=1：刚点了移走、还在撤销窗口里的，不算在清空范围（否则撤销/移回的信会被一起删掉）
+        // 有信正在移出：还在撤销时间里的（moving=1），或者撤销时间过了、服务器上还没移走的（占位 uid<0，原处是这个文件夹；
+        // 离线时会一直排着，移动最终失败还会放回来）。它在服务器上还躺在这个文件夹，而服务器那边是整个文件夹清掉的，会把它一起永久删除。
+        // 等它移走再清
+        let moving: i64 = st.conn.query_row("SELECT COUNT(*) FROM messages WHERE (folder_id=?1 AND moving=1) OR (orig_folder=?1 AND uid<0)", [folder_id], |r| r.get(0)).map_err(e)?;
+        if moving > 0 {
+            return Err(crate::i18n::t("有邮件正在移出这个文件夹，等它移走了再清空", "Some emails are still being moved out of this folder. Try again once they've been moved").into());
+        }
         let mut q = st.conn.prepare("SELECT id FROM messages WHERE folder_id=? AND uid>0 AND moving=0").map_err(e)?;
         let ids: Vec<i64> = q.query_map([folder_id], |r| r.get(0)).map_err(e)?.filter_map(|x| x.ok()).collect();
         st.delete_messages(&ids).map_err(e)?;
@@ -1385,6 +1394,7 @@ pub struct AccountPatch {
     oauth_ticket: Option<String>,
     focus: Option<Vec<String>>,
     ai_level: Option<String>,
+    history: Option<i64>,
 }
 
 #[tauri::command]
@@ -1458,6 +1468,18 @@ pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPat
             return Err(crate::i18n::t("AI 处理方式不对", "Invalid AI mode").into());
         }
         st.conn.execute("UPDATE accounts SET ai_level=? WHERE id=?", params![v, id]).map_err(e)?;
+    }
+    if let Some(v) = patch.history {
+        if ![60, 180, 365, 0].contains(&v) {
+            return Err(crate::i18n::t("历史邮件范围不对", "Invalid history range").into());
+        }
+        st.conn.execute("UPDATE accounts SET history=? WHERE id=?", params![v, id]).map_err(e)?;
+    }
+    drop(st);
+    if patch.history.is_some() {
+        if let Some(w) = ctx.workers.lock().unwrap().get(&id) {
+            w.send(Op::History);
+        }
     }
     Ok(())
 }
@@ -1966,6 +1988,175 @@ pub async fn invoice_export(ctx: State<'_, Arc<Ctx>>, ids: Vec<i64>, label: Opti
     .map_err(e)?
 }
 
+// ---------------- 导出邮件到本地 ----------------
+
+/// 同一时间只跑一个导出
+static EXPORT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 用户点了「取消」
+static EXPORT_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 导出结束（包括出错、提前返回）时清掉「正在导出」
+struct ExportGuard;
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        EXPORT_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOut {
+    pub dir: String,
+    pub total: usize,
+    pub done: usize,
+    pub missing: usize,
+    pub cancelled: bool,
+}
+
+#[tauri::command]
+pub async fn export_cancel() -> Res<()> {
+    EXPORT_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// 把本机已同步的邮件导出成一封一个 .eml 文件（按 邮箱/文件夹 分子目录）。没下载原文的逐封补取。
+/// 只读邮件表、只写用户选的目录，不删不改邮件，不调用 AI
+#[tauri::command]
+pub async fn export_mail(ctx: State<'_, Arc<Ctx>>, ids: Option<Vec<i64>>, folder_id: Option<i64>, dir: String) -> Res<ExportOut> {
+    use std::sync::atomic::Ordering;
+    if EXPORT_BUSY.swap(true, Ordering::SeqCst) {
+        return Err(crate::i18n::t("已经有一个导出在进行，等它完成或先取消", "An export is already running. Wait for it to finish or cancel it first").into());
+    }
+    let _guard = ExportGuard;
+    EXPORT_STOP.store(false, Ordering::SeqCst);
+
+    let base = std::path::PathBuf::from(&dir);
+    if !base.is_absolute() || !base.is_dir() {
+        return Err(crate::i18n::t("找不到选的文件夹", "The chosen folder was not found").into());
+    }
+
+    // (id, account_id, 文件夹 path, uid, has_body, date, from_name, from_addr, subject, 邮箱)
+    type Row = (i64, i64, String, i64, bool, i64, String, String, String, String);
+    const SEL: &str = "SELECT m.id, m.account_id, f.path, m.uid, m.has_body, m.date, m.from_name, m.from_addr, m.subject, a.email FROM messages m JOIN folders f ON f.id=m.folder_id JOIN accounts a ON a.id=m.account_id WHERE m.uid>0 AND m.moving=0 AND ";
+    let map = |r: &rusqlite::Row| -> rusqlite::Result<Row> { Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)) };
+    let mut rows: Vec<Row> = {
+        let st = ctx.store.lock().unwrap();
+        if let Some(fid) = folder_id {
+            let mut q = st.conn.prepare(&format!("{SEL} m.folder_id=? ORDER BY m.date")).map_err(e)?;
+            let v = q.query_map([fid], map).map_err(e)?.filter_map(|x| x.ok()).collect();
+            v
+        } else if let Some(ids) = ids.as_ref() {
+            let ids: Vec<i64> = ids.iter().copied().take(5000).collect();
+            let mut out = Vec::new();
+            for chunk in ids.chunks(500) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let mut q = st.conn.prepare(&format!("{SEL} m.id IN ({ph}) ORDER BY m.date")).map_err(e)?;
+                out.extend(q.query_map(params_from_iter(chunk.iter()), map).map_err(e)?.filter_map(|x| x.ok()));
+            }
+            out
+        } else {
+            Vec::new()
+        }
+    };
+    if rows.is_empty() {
+        return Err(crate::i18n::t("没有可导出的邮件", "Nothing to export").into());
+    }
+    rows.sort_by_key(|r| r.5);
+
+    let root = base.join(format!("KojooMail-export-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::create_dir_all(&root).map_err(e)?;
+
+    let total = rows.len();
+    let (mut done, mut missing, mut cancelled) = (0usize, 0usize, false);
+    let mut timeouts = 0u32;
+    let mut give_up_fetch = false;
+    for batch in rows.chunks(10) {
+        if EXPORT_STOP.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        // 先把这一批没原文的都交给对应账号的连接，再按顺序等
+        let mut waits: Vec<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>> = Vec::with_capacity(batch.len());
+        {
+            let workers = ctx.workers.lock().unwrap();
+            for r in batch {
+                if r.4 || give_up_fetch {
+                    waits.push(None);
+                    continue;
+                }
+                match workers.get(&r.1) {
+                    Some(w) => {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        w.send(Op::Body { msg_id: r.0, path: r.2.clone(), uid: r.3 as u32, reply: tx });
+                        waits.push(Some(rx));
+                    }
+                    None => waits.push(None),
+                }
+            }
+        }
+        for (r, wait) in batch.iter().zip(waits) {
+            if !r.4 {
+                if give_up_fetch {
+                    missing += 1;
+                    continue;
+                }
+                let Some(rx) = wait else {
+                    missing += 1;
+                    continue;
+                };
+                match tokio::time::timeout(Duration::from_secs(60), rx).await {
+                    Ok(Ok(Ok(()))) => timeouts = 0,
+                    Ok(_) => {
+                        missing += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        missing += 1;
+                        timeouts += 1;
+                        // 连接坏了别一封封等下去：剩下没原文的都不再补取
+                        if timeouts >= 5 {
+                            give_up_fetch = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let src = ctx.store.lock().unwrap().eml_path(r.0);
+            if !src.exists() {
+                missing += 1;
+                continue;
+            }
+            // 库里存的文件夹路径是服务器用的编码（中文是 &XfJT0ZAB- 这样的）：转回文字再当目录名
+            let sub = root.join(crate::invoice::safe_name(&r.9, 80)).join(crate::invoice::safe_name(&crate::text::decode_mutf7(&r.2), 80));
+            if std::fs::create_dir_all(&sub).is_err() {
+                missing += 1;
+                continue;
+            }
+            let when = chrono::DateTime::from_timestamp(r.5, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y%m%d-%H%M").to_string()).unwrap_or_else(|| "00000000-0000".into());
+            let who = if r.6.trim().is_empty() { &r.7 } else { &r.6 };
+            let subj = if r.8.trim().is_empty() { crate::i18n::t("无主题", "No subject").to_string() } else { r.8.clone() };
+            let stem = format!("{when}_{}_{}", crate::invoice::safe_name(who, 30), crate::invoice::safe_name(&subj, 60));
+            let mut target = sub.join(format!("{stem}.eml"));
+            let mut n = 2;
+            while target.exists() {
+                target = sub.join(format!("{stem} ({n}).eml"));
+                n += 1;
+            }
+            let t2 = target.clone();
+            let ok = tokio::task::spawn_blocking(move || std::fs::copy(&src, &t2).is_ok()).await.unwrap_or(false);
+            if ok {
+                crate::os::mark_from_internet(&target);
+                done += 1;
+            } else {
+                missing += 1;
+            }
+        }
+        let _ = ctx.app.emit("export-progress", serde_json::json!({ "done": done, "missing": missing, "total": total }));
+    }
+    crate::os::reveal(&root);
+    Ok(ExportOut { dir: root.to_string_lossy().into_owned(), total, done, missing, cancelled })
+}
+
 /// 新建（id = 0）或修改一个发票项目，返回编号
 #[tauri::command]
 pub async fn invoice_project_save(ctx: State<'_, Arc<Ctx>>, project: crate::invoice::Project) -> Res<i64> {
@@ -2123,6 +2314,12 @@ pub fn ai_allowed_for(ctx: &Ctx, msg_id: i64) -> Res<()> {
     if ok { Ok(()) } else { Err(crate::i18n::t("这个账号设成了不用 AI，邮件内容不会发给模型（可在设置 → 账号里改）", "AI is turned off for this account, so its mail is never sent to a model (change this in Settings → Accounts).").into()) }
 }
 
+/// 写信时按发件账号查：这个账号设成了「不用 AI」就不让把草稿发给模型
+fn ai_allowed_account(ctx: &Ctx, account_id: i64) -> Res<()> {
+    let ok: bool = ctx.store.lock().unwrap().conn.query_row("SELECT ai_allowed FROM accounts WHERE id=?", [account_id], |r| r.get(0)).unwrap_or(false);
+    if ok { Ok(()) } else { Err(crate::i18n::t("这个账号设成了不用 AI，邮件内容不会发给模型（可在设置 → 账号里改）", "AI is turned off for this account, so its mail is never sent to a model (change this in Settings → Accounts).").into()) }
+}
+
 #[tauri::command]
 pub async fn ai_analyze(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<()> {
     if !ai::configured(&ctx) {
@@ -2134,11 +2331,15 @@ pub async fn ai_analyze(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<()> {
 }
 
 #[tauri::command]
-pub async fn ai_draft(ctx: State<'_, Arc<Ctx>>, id: i64, tone: String, lang: String, hint: String) -> Res<String> {
+pub async fn ai_draft(ctx: State<'_, Arc<Ctx>>, id: i64, tone: String, lang: String, hint: String, account_id: Option<i64>) -> Res<String> {
     if !ai::configured(&ctx) {
         return Err(crate::i18n::t("还没设置 AI", "AI isn't set up yet").into());
     }
     ai_allowed_for(&ctx, id)?;
+    // 回复时可以换发件账号，「重写」还会带上已经写的草稿：发件账号不用 AI 的也拦
+    if let Some(aid) = account_id {
+        ai_allowed_account(&ctx, aid)?;
+    }
     let (subject, from, body): (String, String, String) = ctx
         .store
         .lock()
@@ -2166,9 +2367,13 @@ pub async fn ai_draft(ctx: State<'_, Arc<Ctx>>, id: i64, tone: String, lang: Str
 }
 
 #[tauri::command]
-pub async fn ai_rewrite(ctx: State<'_, Arc<Ctx>>, text: String, op: String, arg: String) -> Res<String> {
+pub async fn ai_rewrite(ctx: State<'_, Arc<Ctx>>, text: String, op: String, arg: String, account_id: Option<i64>) -> Res<String> {
     if !ai::configured(&ctx) {
         return Err(crate::i18n::t("还没设置 AI", "AI isn't set up yet").into());
+    }
+    // 发件账号设成了「不用 AI」：草稿（回复里常带着对方的话）也不发给模型
+    if let Some(aid) = account_id {
+        ai_allowed_account(&ctx, aid)?;
     }
     if text.trim().is_empty() {
         return Err(crate::i18n::t("先写点内容", "Write something first").into());

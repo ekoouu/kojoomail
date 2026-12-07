@@ -41,7 +41,10 @@ export default function Welcome() {
         </div>
         <div style={{ height: .5, background: 'var(--line)', margin: '18px 0 12px' }} />
         <div style={{ fontSize: 12, color: 'var(--sec)', lineHeight: 1.6 }}>{L('QQ、网易、iCloud 不对第三方客户端开放一键登录，需要在邮箱设置里生成授权码。', "QQ, NetEase and iCloud don't offer one-click sign-in to third-party apps; create an app password in your mailbox settings.")}</div>
-        <button className="btn link sm" style={{ marginTop: 8, paddingLeft: 0 }} onClick={() => set({ guide: true })}><Icon name="doc" size={14} />{L('先看看怎么用', 'How it works')}</button>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
+          <button className="btn link sm" style={{ marginTop: 8, paddingLeft: 0 }} onClick={() => set({ guide: true })}><Icon name="doc" size={14} />{L('先看看怎么用', 'How it works')}</button>
+          <button className="btn link sm" style={{ marginTop: 2, paddingLeft: 0, display: 'flex' }} onClick={() => set({ page: 'settings', settingsTab: 'general' })}><Icon name="gear" size={14} />{L('网络与代理设置', 'Network & proxy settings')}</button>
+        </div>
       </div>
     </div>
   )

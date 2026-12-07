@@ -6,6 +6,7 @@ import { keyText } from '../lib/platform'
 import { api, errText, type Folder } from '../lib/api'
 import { Sheet, useMenu, type MenuItem } from '../ui'
 import { L } from '../lib/i18n'
+import { exportMail } from '../lib/exportMail'
 
 const ROLE_NAME: Record<string, string> = { inbox: L('收件箱', 'Inbox'), sent: L('已发送', 'Sent'), drafts: L('草稿', 'Drafts'), archive: L('归档', 'Archive'), junk: L('垃圾邮件', 'Junk'), trash: L('已删除', 'Trash'), all: L('所有邮件', 'All mail'), starred: L('已加星标', 'Starred') }
 const ROLE_ICON: Record<string, string> = { inbox: 'inbox', sent: 'send', drafts: 'draft', archive: 'archive', junk: 'ban', trash: 'trash', all: 'mail', starred: 'flag' }
@@ -88,6 +89,7 @@ export default function Sidebar() {
     e.preventDefault()
     const items: MenuItem[] = [
       { label: L('新建子文件夹', 'New subfolder'), icon: 'plus', run: () => setFolderEdit({ accountId, parent: f }) },
+      { label: L('导出到本地…', 'Export to disk…'), icon: 'download', run: () => exportMail({ folderId: f.id }) },
     ]
     if (!f.role) {
       items.push(

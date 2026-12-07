@@ -203,12 +203,12 @@ export default function Compose() {
   const rewrite = async (op: string, arg = '') => {
     if (!body.trim()) { s.toast(L('先写点内容', 'Write something first')); return }
     setAiBusy(op)
-    try { const t = await api.aiRewrite(body, op, arg); setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
+    try { const t = await api.aiRewrite(body, op, arg, accountId); setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
   }
   const aiDraft = async () => {
     if (!base) return
     setAiBusy('draft')
-    try { const t = await api.aiDraft(base.id, tone, base.ai?.replyLang || 'auto', body.trim() ? `参考我已经写的内容：${body.slice(0, 500)}` : ''); setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
+    try { const t = await api.aiDraft(base.id, tone, base.ai?.replyLang || 'auto', body.trim() ? `参考我已经写的内容：${body.slice(0, 500)}` : '', accountId); setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
   }
 
   useEffect(() => {

@@ -302,6 +302,8 @@ async fn analyze(ctx: &Arc<Ctx>, id: i64, force: bool) -> Result<()> {
     );
     let models = if force { vec![s.ai_model_fine.clone(), s.ai_model.clone(), s.ai_model_backup.clone()] } else { vec![s.ai_model.clone(), s.ai_model_backup.clone()] };
     let r = if classify { chat_json(ctx, &models, &with_lang(CLASSIFY), &user, 400).await } else { chat_json(ctx, &models, &with_custom(&with_lang(&if s.ai_todos { SYSTEM.to_string() } else { format!("{SYSTEM}\n- 用户关闭了待办提取：todos 一律返回 []") }), &s.ai_custom), &user, 1200).await };
+    // 回来的 JSON 能解析但没内容（{}，或者被截断后补成的半个对象）：按失败算，别拿空白盖掉原来的批注、删掉原来的待办
+    let r = r.and_then(|(v, model)| if complete(&v, classify) { Ok((v, model)) } else { Err(anyhow!("{}", crate::i18n::t("AI 返回的内容不完整", "The AI response was incomplete"))) });
     let todos_on = settings::load(ctx).ai_todos;
     let st = ctx.store.lock().unwrap();
     st.ai_count_up()?;
@@ -368,6 +370,12 @@ async fn analyze(ctx: &Arc<Ctx>, id: i64, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// 模型回的批注够不够用：分类必须有；完整批注还必须有摘要
+fn complete(v: &Value, classify: bool) -> bool {
+    let has = |k: &str| v.get(k).and_then(|x| x.as_str()).is_some_and(|s| !s.trim().is_empty());
+    has("category") && (classify || has("summary"))
+}
+
 /// 写入这封信 AI 提取的待办：同一封信重新分析时替换 AI 提取的那部分。
 /// 用户勾掉或删除过这封信的 AI 待办（done>=1），重新分析不再动它的待办，返回 false。
 fn write_ai_todos(conn: &rusqlite::Connection, msg_id: i64, account_id: i64, priority: &str, subject: &str, from: &str, v: &Value) -> rusqlite::Result<bool> {
@@ -375,8 +383,14 @@ fn write_ai_todos(conn: &rusqlite::Connection, msg_id: i64, account_id: i64, pri
     if settled {
         return Ok(false);
     }
+    // 模型漏了 todos 字段：原来的待办不动。明确给了数组（哪怕是空的）才替换
+    let Some(todos) = v.get("todos").and_then(|x| x.as_array()) else { return Ok(false) };
+    // 给了待办、但没有一条能用（字段名写错之类）：也不动原来的
+    if !todos.is_empty() && !todos.iter().any(|t| t.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.trim().is_empty())) {
+        return Ok(false);
+    }
     conn.execute("DELETE FROM todos WHERE msg_id=? AND source='ai' AND done=0", [msg_id])?;
-    if let Some(todos) = v.get("todos").and_then(|x| x.as_array()) {
+    {
         for t in todos.iter().take(5) {
             let txt = t.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
             if txt.is_empty() {
@@ -726,6 +740,13 @@ mod tests {
             // 第一次写入
             assert!(write_ai_todos(c, 1, 1, "normal", "S", "x", &v).unwrap());
             assert_eq!(count(1), 2);
+            // 模型漏了 todos 字段：原来的待办不动；明确给了空数组才清掉（拿第 2 封试，试完清干净）
+            assert!(write_ai_todos(c, 2, 1, "normal", "S", "x", &v).unwrap());
+            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "x", &serde_json::json!({"summary":"只有摘要"})).unwrap());
+            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "x", &serde_json::json!({"todos":[{"task":"字段名写错了"}]})).unwrap());
+            assert_eq!(count(2), 2);
+            assert!(write_ai_todos(c, 2, 1, "normal", "S", "x", &serde_json::json!({"todos":[]})).unwrap());
+            assert_eq!(count(2), 0);
             // 都没处理过：替换而不是累加
             assert!(write_ai_todos(c, 1, 1, "normal", "S", "x", &v).unwrap());
             assert_eq!(count(1), 2);
@@ -763,5 +784,28 @@ mod tests {
             assert_eq!(shown(), 0);
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod complete_tests {
+    use super::complete;
+    use serde_json::json;
+
+    /// 模型回了空对象、或者截断后只剩半个对象：不算分析成功（不然会拿空白盖掉原来的批注和待办）
+    #[test]
+    fn empty_or_partial_answer_is_not_complete() {
+        assert!(!complete(&json!({}), false));
+        assert!(!complete(&json!({}), true));
+        assert!(!complete(&json!({ "category": "询盘" }), false));
+        assert!(!complete(&json!({ "summary": "  ", "category": "询盘" }), false));
+        assert!(!complete(&json!({ "summary": "对方问价" }), false));
+    }
+
+    #[test]
+    fn normal_answers_are_complete() {
+        assert!(complete(&json!({ "summary": "对方问价", "category": "询盘", "todos": [] }), false));
+        // 只分类的模式本来就没有摘要
+        assert!(complete(&json!({ "category": "通知", "priority": "low" }), true));
     }
 }

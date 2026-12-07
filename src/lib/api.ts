@@ -13,10 +13,14 @@ export type Account = {
   focus: string[]
   /** full：完整批注；classify：只分类 */
   aiLevel: 'full' | 'classify'
+  /** 下载多久的历史邮件，天：60 / 180 / 365，0 = 全部 */
+  history: number
 }
 
 /** 可以选作常用分类的 AI 类别（「其他」不当页签） */
 export const FOCUS_CATS = ['询盘', '待办', '账单', '通知', '订阅', '个人'] as const
+/** 导出邮件的结果：dir 是这次新建的导出文件夹 */
+export type ExportOut = { dir: string; total: number; done: number; missing: number; cancelled: boolean }
 export type Folder = { id: number; accountId: number; path: string; name: string; role: string; unread: number; total: number; delim: string }
 export type Status = {
   accountId: number; state: 'connecting' | 'syncing' | 'idle' | 'error' | 'offline' | ''; error: string; errorKind: '' | 'auth' | 'network' | 'store'
@@ -120,7 +124,7 @@ export const api = {
   ruleOrder: (ids: number[]) => call<void>('rule_order', { ids }),
   testAccount: (input: AccountIn) => call<void>('test_account', { input }),
   addAccount: (input: AccountIn) => call<number>('add_account', { input }),
-  updateAccount: (id: number, patch: Partial<{ displayName: string; label: string; color: string; signature: string; aiAllowed: boolean; password: string; oauthTicket: string; focus: string[]; aiLevel: 'full' | 'classify' }>) => call<void>('update_account', { id, patch }),
+  updateAccount: (id: number, patch: Partial<{ displayName: string; label: string; color: string; signature: string; aiAllowed: boolean; password: string; oauthTicket: string; focus: string[]; aiLevel: 'full' | 'classify'; history: number }>) => call<void>('update_account', { id, patch }),
   /** 打开浏览器一键登录，完成后返回票据和登录的邮箱 */
   oauthLogin: (provider: string, hint?: string) => call<{ ticket: string; email: string }>('oauth_login', { provider, hint: hint ?? null }),
   oauthCancel: () => call<void>('oauth_cancel'),
@@ -153,14 +157,18 @@ export const api = {
   invoiceOpen: (fileId: number) => call<void>('invoice_open', { fileId }),
   /** 导出成压缩包，返回 [存到哪了, 没取到的文件数] */
   invoiceExport: (ids: number[], label?: string) => call<[string, number]>('invoice_export', { ids, label: label ?? null }),
+  /** 把邮件导出成一封一个 .eml 文件到用户选的文件夹（ids 和 folderId 二选一） */
+  exportMail: (p: { ids?: number[]; folderId?: number; dir: string }) => call<ExportOut>('export_mail', { ids: p.ids ?? null, folderId: p.folderId ?? null, dir: p.dir }),
+  exportCancel: () => call<void>('export_cancel'),
   /** 新建（id = 0）或修改一个发票项目，返回它的编号 */
   invoiceProjectSave: (project: Omit<InvoiceProject, 'count' | 'total'>) => call<number>('invoice_project_save', { project }),
   invoiceProjectDelete: (id: number) => call<void>('invoice_project_delete', { id }),
   /** 手动把一张发票加进项目（add）、移出（remove）、撤掉手动调整（reset） */
   invoiceProjectItem: (project: number, invoice: number, action: 'add' | 'remove' | 'reset') => call<void>('invoice_project_item', { project, invoice, action }),
   aiAnalyze: (id: number) => call<void>('ai_analyze', { id }),
-  aiDraft: (id: number, tone: string, lang: string, hint: string) => call<string>('ai_draft', { id, tone, lang, hint }),
-  aiRewrite: (text: string, op: string, arg: string) => call<string>('ai_rewrite', { text, op, arg }),
+  /** accountId：写信窗口里当前选的发件账号（它设了不用 AI 时也拦）；读信页直接起草时不用传 */
+  aiDraft: (id: number, tone: string, lang: string, hint: string, accountId?: number) => call<string>('ai_draft', { id, tone, lang, hint, accountId: accountId ?? null }),
+  aiRewrite: (text: string, op: string, arg: string, accountId: number) => call<string>('ai_rewrite', { text, op, arg, accountId }),
   /** 翻译邮件正文：items 是正文里取出的文字段，按原顺序返回译文（后端按邮件+语言缓存） */
   aiTranslate: (id: number, lang: string, items: string[]) => call<string[]>('ai_translate', { id, lang, items }),
   saveSettings: (s: Settings) => call<Settings>('save_settings', { s }),

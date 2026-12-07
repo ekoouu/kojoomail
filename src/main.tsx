@@ -150,7 +150,7 @@ function App() {
     <div className="app">
       <TitleBar searchRef={searchRef} />
       <div className="body">
-        {s.accounts.length === 0 ? <Welcome /> : (
+        {s.accounts.length === 0 && s.page !== 'settings' ? <Welcome /> : (
           <>
             {s.page !== 'settings' && <Sidebar />}
             {s.page === 'mail' && <div className="panel"><MailList /><Reader /></div>}

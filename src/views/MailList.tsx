@@ -7,6 +7,7 @@ import { dayGroup, shortTime, who } from '../lib/format'
 import { Avatar, Empty, Kojoo, Seg, Sheet, TipText, useMenu, type MenuItem } from '../ui'
 import { folderName } from './Sidebar'
 import { catLabel, L, plural } from '../lib/i18n'
+import { exportMail } from '../lib/exportMail'
 
 export function laterOptions(): [string, number][] {
   const now = new Date()
@@ -104,6 +105,7 @@ export function mailMenu(m: MsgLite, ids: number[]): MenuItem[] {
   }
   const acc = sameAccount(ids)
   if (acc) items.push({ label: L('移动到…', 'Move to…'), icon: 'folder', run: () => s.set({ movePick: { ids, accountId: acc } }) })
+  items.push({ label: L('导出到本地…', 'Export to disk…'), icon: 'download', run: () => exportMail({ ids }) })
   if (anyNotJunk) items.push({ label: L('标为垃圾邮件', 'Mark as junk'), icon: 'ban', run: () => s.move(ids, 'junk', L('移到垃圾邮件', 'moved to Junk')) })
   if (allTrash) items.push({ label: L('彻底删除', 'Delete forever'), icon: 'trash', danger: true, run: async () => { if (await ask(L(`彻底删除 ${ids.length} 封邮件？删除后无法恢复。`, `Permanently delete ${plural(ids.length, '', 'email')}? This can't be undone.`))) s.removeForever(ids) } })
   else items.push({ label: L('删除', 'Delete'), icon: 'trash', key: 'Del', run: () => s.move(ids, 'trash', L('删除', 'deleted')) })
@@ -219,6 +221,7 @@ export default function MailList() {
     ]
     if (selectedRows.some((m) => m.role !== 'inbox')) items.push({ label: L('移回收件箱', 'Move to Inbox'), icon: 'inbox', run: () => s.move(checked, 'inbox', L('移回收件箱', 'moved to Inbox')) })
     if (selectedRows.some((m) => m.role !== 'junk')) items.push({ label: L('标为垃圾邮件', 'Mark as junk'), icon: 'ban', run: () => s.move(checked, 'junk', L('移到垃圾邮件', 'moved to Junk')) })
+    items.push({ label: L('导出到本地…', 'Export to disk…'), icon: 'download', run: () => exportMail({ ids: checked }) })
     menu.openBelow(el, items)
   }
 
