@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>隐私政策 Privacy Policy · Kojoo Mail</title>
-<link rel="icon" type="image/png" href="favicon.png">
+<title>Privacy Policy · Kojoo Mail</title>
 <link rel="canonical" href="https://kojoomail.songxxai.com/privacy">
+<link rel="icon" type="image/png" href="favicon.png">
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
@@ -14,71 +14,8 @@
     <a class="back" href="./"><img class="logo" src="icon.png" alt=""><span class="name">Kojoo Mail</span></a>
   </header>
 
-  <h1>隐私政策</h1>
-  <p class="meta">最后更新：2026 年 12 月 7 日</p>
-
-  <p>Kojoo Mail（以下称「本软件」）是运行在你自己电脑上（Windows、macOS 或 Linux）的开源桌面邮件客户端（<a href="https://github.com/ekoouu/kojoomail">源代码公开</a>）。本软件<strong>没有自己的后端服务器</strong>，开发者不会访问、接收、中转或保存你的任何邮件、登录凭据、账号信息或使用数据。</p>
-
-  <h2>1. 本软件访问哪些数据</h2>
-  <ul>
-    <li><b>邮件与文件夹</b>：你添加的邮箱里的邮件（标题、发件人/收件人、正文、附件、标记、文件夹），由本软件直接从你的邮件服务商通过 IMAP 下载到你的电脑；你撰写的邮件通过 SMTP（Outlook 个人/企业 OAuth 账号通过 Microsoft Graph API）直接发出。</li>
-    <li><b>登录凭据</b>：你输入的邮箱密码 / 应用专用密码，或通过 Google / Microsoft 官方 OAuth 2.0 授权页面获得的授权令牌（refresh token / access token）。</li>
-    <li><b>可选配置</b>：你自行填写的 AI 模型服务地址和 API 密钥、邮件整理规则、发票台账项目及本地待办事项。</li>
-  </ul>
-
-  <h2>2. 数据存在哪里与保护方式</h2>
-  <ul>
-    <li>邮件缓存、应用设置、规则、发票台账与待办仅保存在你电脑的本地数据目录（Windows：<code>%APPDATA%\KojooMail</code>；macOS：<code>~/Library/Application Support/KojooMail</code>；Linux：<code>~/.local/share/KojooMail</code>）。</li>
-    <li>密码、应用专用密码、OAuth 长期授权令牌和 AI 密钥仅存储在操作系统的安全凭据库中（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service），由操作系统加密保护，不写入本地 SQLite 数据库。</li>
-    <li>OAuth 短期访问令牌（access token）仅保存在内存中，不落盘。</li>
-    <li>若你主动使用「设置 → 关于 → 加密配置备份」，本软件会用你自己设定的密码（PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC-SHA256）把配置（可选含凭据）导出为你指定的本地 <code>.kjm-backup</code> 文件，不会上传到任何服务器。</li>
-    <li>除下文第 3、4 条明确说明的情形外，上述数据不会发送给开发者或任何第三方。</li>
-  </ul>
-
-  <h2>3. Google 账号数据（Gmail）</h2>
-  <p>当你选择使用 Google OAuth 2.0（授权码 + PKCE，本地回环回调 <code>http://127.0.0.1</code>）连接 Gmail 时，本软件仅请求以下权限范围：</p>
-  <ul>
-    <li><code>https://mail.google.com/</code>：Google 官方 IMAP/SMTP <code>XOAUTH2</code> 协议所必需的权限范围，用于在本软件内直接收取、阅读、搜索、标记、归档、移动、删除、导入和发送你自己的 Gmail 邮件。</li>
-    <li><code>openid</code> 与 <code>email</code>：仅用于识别你登录的 Gmail 邮箱地址，以便自动完成本地账号配置并校验重新授权时为同一账号。</li>
-  </ul>
-  <p>我们对 Google 用户数据的承诺：</p>
-  <ul>
-    <li>授权令牌仅保存在你本机的系统凭据库中，仅用于从你的电脑直连 Google 官方服务器（<code>oauth2.googleapis.com</code>、<code>imap.gmail.com</code>、<code>smtp.gmail.com</code>），绝不经过开发者服务器。</li>
-    <li>不会用于广告投放、用户画像或任何商业转售，开发者无法也绝不会人工读取你的邮件。</li>
-    <li><strong>绝不会</strong>将通过 Google Workspace API 获取的任何数据用于开发、改进或训练通用/非个性化的 AI 或机器学习（ML）模型。</li>
-    <li>Kojoo Mail 对从 Google API 获得的信息的使用和向其他任何应用的传输，均遵守 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API 服务用户数据政策</a>，包括其中的「有限使用」（Limited Use）要求。</li>
-    <li>你可以随时在 <a href="https://myaccount.google.com/permissions">Google 账号第三方访问权限</a> 页面撤销对 Kojoo Mail 的授权。</li>
-  </ul>
-
-  <h2>4. 可选 AI 功能与本地 MCP 接口</h2>
-  <ul>
-    <li><b>AI 功能默认关闭</b>：只有在你自己主动填写外部模型服务地址与 API 密钥（BYOK）后才会启用。</li>
-    <li>启用后，仅在你使用摘要、分类、提取待办、翻译、问邮箱或起草回复等面向你的功能时，本软件才会直接从你的电脑将相关邮件内容发送给<b>你自己配置的</b>模型服务商，由该服务商按其隐私条款即时处理。开发者不经手、不存储这些内容。</li>
-    <li>每个邮箱都可以在「设置 → 账号」中单独设为「不用 AI」；关闭后，该邮箱的任何邮件内容都不会被发送给任何模型服务或本地 MCP 接口。</li>
-    <li>通过 Google API 获取的邮件内容仅在你主动开启 AI 且允许该 Gmail 账号使用 AI 时，为了提供上述即时用户功能而发送给你自行选择的模型服务，绝不用于训练通用 AI/ML 模型或其他用途。</li>
-    <li><b>外部 AI Agent（MCP）默认关闭</b>：仅当你在「设置 → AI 与模型」中手动开启并自行配置本机客户端（如 Claude Desktop、Cursor）时，才会通过本机标准输入输出（stdio）向你本机运行的 Agent 提供对已允许 AI 的本地邮件缓存的访问；不会对外开放网络端口，也不会自动发信或删信。</li>
-  </ul>
-
-  <h2>5. 网络连接清单</h2>
-  <p>本软件仅建立以下网络连接：你添加的邮件服务商服务器（IMAP/SMTP）、OAuth 登录时的 Google / Microsoft 官方认证服务、Outlook 发信使用的 Microsoft Graph 接口、你自行配置的 AI 模型接口，以及 Windows/macOS 上每天一次的自动更新检查（访问 <code>mail.songxxai.com/kojoomail/update/latest.json</code>，仅下载静态版本号与签名信息，不上传任何用户数据或设备标识）。本软件不含任何统计、遥测、埋点、追踪或广告代码。</p>
-
-  <h2>6. 数据留存与删除</h2>
-  <ul>
-    <li>所有数据仅留存在你的个人电脑上，留存时间完全由你控制。</li>
-    <li>在「设置 → 账号」中移除某个邮箱，会立即删除该账号在本机的全部邮件缓存、索引及系统凭据库中的密码/授权令牌。</li>
-    <li>卸载本软件后，删除对应平台的本地数据目录（见第 2 条）即可彻底清除所有本地数据。</li>
-    <li>Google OAuth 授权可随时在 <a href="https://myaccount.google.com/permissions">Google 账号权限页</a> 撤销。</li>
-  </ul>
-
-  <h2>7. 诊断日志</h2>
-  <p>仅当你主动点击「设置 → 关于 → 导出诊断信息」时，本软件会在「下载」文件夹生成一份本地文本日志（包含连接、同步与发信状态）。邮箱地址会自动打码，不包含任何密码、授权令牌或邮件正文，是否发送给开发者完全由你决定。</p>
-
-  <h2>8. 政策变更与联系方式</h2>
-  <p>若软件的数据处理方式发生变化，我们会同步更新本页面和顶部的更新日期。如有隐私相关问题或建议，请联系 <a href="mailto:eko@kojoo.co">eko@kojoo.co</a>。</p>
-
-  <hr>
-
-  <h1 class="en-h">Privacy Policy</h1>
+  <h1>Privacy Policy</h1>
+  <p class="meta" style="margin-bottom: 2px"><a href="#zh">中文版 Chinese version ↓</a></p>
   <p class="meta">Last updated: December 7, 2026</p>
 
   <p>Kojoo Mail ("the app") is an open-source desktop email client that runs locally on your own computer (Windows, macOS, or Linux; <a href="https://github.com/ekoouu/kojoomail">source code</a>). The app has <strong>no developer-operated backend servers</strong>. The developer never accesses, receives, proxies, or stores any of your emails, credentials, account details, or usage telemetry.</p>
@@ -140,10 +77,74 @@
   <h2>8. Changes and contact</h2>
   <p>Updates to this policy will be posted on this page with an updated date. For privacy questions or requests, contact <a href="mailto:eko@kojoo.co">eko@kojoo.co</a>.</p>
 
+  <hr>
+
+  <h1 class="en-h" id="zh">隐私政策</h1>
+  <p class="meta">最后更新：2026 年 12 月 7 日</p>
+
+  <p>Kojoo Mail（以下称「本软件」）是运行在你自己电脑上（Windows、macOS 或 Linux）的开源桌面邮件客户端（<a href="https://github.com/ekoouu/kojoomail">源代码公开</a>）。本软件<strong>没有自己的后端服务器</strong>，开发者不会访问、接收、中转或保存你的任何邮件、登录凭据、账号信息或使用数据。</p>
+
+  <h2>1. 本软件访问哪些数据</h2>
+  <ul>
+    <li><b>邮件与文件夹</b>：你添加的邮箱里的邮件（标题、发件人/收件人、正文、附件、标记、文件夹），由本软件直接从你的邮件服务商通过 IMAP 下载到你的电脑；你撰写的邮件通过 SMTP（Outlook 个人/企业 OAuth 账号通过 Microsoft Graph API）直接发出。</li>
+    <li><b>登录凭据</b>：你输入的邮箱密码 / 应用专用密码，或通过 Google / Microsoft 官方 OAuth 2.0 授权页面获得的授权令牌（refresh token / access token）。</li>
+    <li><b>可选配置</b>：你自行填写的 AI 模型服务地址和 API 密钥、邮件整理规则、发票台账项目及本地待办事项。</li>
+  </ul>
+
+  <h2>2. 数据存在哪里与保护方式</h2>
+  <ul>
+    <li>邮件缓存、应用设置、规则、发票台账与待办仅保存在你电脑的本地数据目录（Windows：<code>%APPDATA%\KojooMail</code>；macOS：<code>~/Library/Application Support/KojooMail</code>；Linux：<code>~/.local/share/KojooMail</code>）。</li>
+    <li>密码、应用专用密码、OAuth 长期授权令牌和 AI 密钥仅存储在操作系统的安全凭据库中（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service），由操作系统加密保护，不写入本地 SQLite 数据库。</li>
+    <li>OAuth 短期访问令牌（access token）仅保存在内存中，不落盘。</li>
+    <li>若你主动使用「设置 → 关于 → 加密配置备份」，本软件会用你自己设定的密码（PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC-SHA256）把配置（可选含凭据）导出为你指定的本地 <code>.kjm-backup</code> 文件，不会上传到任何服务器。</li>
+    <li>除下文第 3、4 条明确说明的情形外，上述数据不会发送给开发者或任何第三方。</li>
+  </ul>
+
+  <h2>3. Google 账号数据（Gmail）</h2>
+  <p>当你选择使用 Google OAuth 2.0（授权码 + PKCE，本地回环回调 <code>http://127.0.0.1</code>）连接 Gmail 时，本软件仅请求以下权限范围：</p>
+  <ul>
+    <li><code>https://mail.google.com/</code>：Google 官方 IMAP/SMTP <code>XOAUTH2</code> 协议所必需的权限范围，用于在本软件内直接收取、阅读、搜索、标记、归档、移动、删除、导入和发送你自己的 Gmail 邮件。</li>
+    <li><code>openid</code> 与 <code>email</code>：仅用于识别你登录的 Gmail 邮箱地址，以便自动完成本地账号配置并校验重新授权时为同一账号。</li>
+  </ul>
+  <p>我们对 Google 用户数据的承诺：</p>
+  <ul>
+    <li>授权令牌仅保存在你本机的系统凭据库中，仅用于从你的电脑直连 Google 官方服务器（<code>oauth2.googleapis.com</code>、<code>imap.gmail.com</code>、<code>smtp.gmail.com</code>），绝不经过开发者服务器。</li>
+    <li>不会用于广告投放、用户画像或任何商业转售，开发者无法也绝不会人工读取你的邮件。</li>
+    <li><strong>绝不会</strong>将通过 Google Workspace API 获取的任何数据用于开发、改进或训练通用/非个性化的 AI 或机器学习（ML）模型。</li>
+    <li>Kojoo Mail 对从 Google API 获得的信息的使用和向其他任何应用的传输，均遵守 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API 服务用户数据政策</a>，包括其中的「有限使用」（Limited Use）要求。</li>
+    <li>你可以随时在 <a href="https://myaccount.google.com/permissions">Google 账号第三方访问权限</a> 页面撤销对 Kojoo Mail 的授权。</li>
+  </ul>
+
+  <h2>4. 可选 AI 功能与本地 MCP 接口</h2>
+  <ul>
+    <li><b>AI 功能默认关闭</b>：只有在你自己主动填写外部模型服务地址与 API 密钥（BYOK）后才会启用。</li>
+    <li>启用后，仅在你使用摘要、分类、提取待办、翻译、问邮箱或起草回复等面向你的功能时，本软件才会直接从你的电脑将相关邮件内容发送给<b>你自己配置的</b>模型服务商，由该服务商按其隐私条款即时处理。开发者不经手、不存储这些内容。</li>
+    <li>每个邮箱都可以在「设置 → 账号」中单独设为「不用 AI」；关闭后，该邮箱的任何邮件内容都不会被发送给任何模型服务或本地 MCP 接口。</li>
+    <li>通过 Google API 获取的邮件内容仅在你主动开启 AI 且允许该 Gmail 账号使用 AI 时，为了提供上述即时用户功能而发送给你自行选择的模型服务，绝不用于训练通用 AI/ML 模型或其他用途。</li>
+    <li><b>外部 AI Agent（MCP）默认关闭</b>：仅当你在「设置 → AI 与模型」中手动开启并自行配置本机客户端（如 Claude Desktop、Cursor）时，才会通过本机标准输入输出（stdio）向你本机运行的 Agent 提供对已允许 AI 的本地邮件缓存的访问；不会对外开放网络端口，也不会自动发信或删信。</li>
+  </ul>
+
+  <h2>5. 网络连接清单</h2>
+  <p>本软件仅建立以下网络连接：你添加的邮件服务商服务器（IMAP/SMTP）、OAuth 登录时的 Google / Microsoft 官方认证服务、Outlook 发信使用的 Microsoft Graph 接口、你自行配置的 AI 模型接口，以及 Windows/macOS 上每天一次的自动更新检查（访问 <code>mail.songxxai.com/kojoomail/update/latest.json</code>，仅下载静态版本号与签名信息，不上传任何用户数据或设备标识）。本软件不含任何统计、遥测、埋点、追踪或广告代码。</p>
+
+  <h2>6. 数据留存与删除</h2>
+  <ul>
+    <li>所有数据仅留存在你的个人电脑上，留存时间完全由你控制。</li>
+    <li>在「设置 → 账号」中移除某个邮箱，会立即删除该账号在本机的全部邮件缓存、索引及系统凭据库中的密码/授权令牌。</li>
+    <li>卸载本软件后，删除对应平台的本地数据目录（见第 2 条）即可彻底清除所有本地数据。</li>
+    <li>Google OAuth 授权可随时在 <a href="https://myaccount.google.com/permissions">Google 账号权限页</a> 撤销。</li>
+  </ul>
+
+  <h2>7. 诊断日志</h2>
+  <p>仅当你主动点击「设置 → 关于 → 导出诊断信息」时，本软件会在「下载」文件夹生成一份本地文本日志（包含连接、同步与发信状态）。邮箱地址会自动打码，不包含任何密码、授权令牌或邮件正文，是否发送给开发者完全由你决定。</p>
+
+  <h2>8. 政策变更与联系方式</h2>
+  <p>若软件的数据处理方式发生变化，我们会同步更新本页面和顶部的更新日期。如有隐私相关问题或建议，请联系 <a href="mailto:eko@kojoo.co">eko@kojoo.co</a>。</p>
+
   <footer class="foot" style="margin-top: 40px;">
-    <a href="./">首页 Home</a>
-    <a href="terms">服务条款 Terms of Service</a>
-    <span>联系 Contact：<a href="mailto:eko@kojoo.co">eko@kojoo.co</a></span>
+    <a href="./">Home 首页</a>
+    <a href="terms">Terms of Service 服务条款</a>
+    <span>Contact 联系：<a href="mailto:eko@kojoo.co">eko@kojoo.co</a></span>
   </footer>
 </main>
 </body>
