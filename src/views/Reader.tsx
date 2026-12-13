@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { open as pickDir } from '@tauri-apps/plugin-dialog'
 import { ask } from '../lib/ask'
 import DOMPurify from 'dompurify'
@@ -27,6 +27,10 @@ export default function Reader() {
   const activeRef = useRef<HTMLDivElement>(null)
   const [previewIdx, setPreviewIdx] = useState<number | null>(null)
   const [savingAll, setSavingAll] = useState(false)
+  const [translatedSubject, setTranslatedSubject] = useState<{ id: number; text: string } | null>(null)
+  const onSubjectChange = useCallback((id: number, text: string | null) => {
+    setTranslatedSubject((current) => text === null ? (current?.id === id ? null : current) : { id, text })
+  }, [])
   useEffect(() => {
     setPreviewIdx(null)
   }, [m?.id])
@@ -88,7 +92,7 @@ export default function Reader() {
         <button className="tb" aria-label={L('更多', 'More')} data-tip={L('更多', 'More')} onClick={(e) => menu.openBelow(e.currentTarget, [{ label: L('打印', 'Print'), icon: 'doc', run: () => printMail(m) }, 'sep', ...mailMenu(m, [m.id]).filter((x) => x === 'sep' || !['reply', 'replyAll', 'forward'].includes(x.icon ?? ''))])}><Icon name="more" /></button>
       </div>
       <div className="reader-scroll">
-        <h2>{m.subject || L('（无主题）', '(no subject)')}</h2>
+        <h2>{(translatedSubject?.id === m.id ? translatedSubject.text : m.subject) || L('（无主题）', '(no subject)')}</h2>
         {before.map((x) => <ThreadItem key={x.id} x={x} />)}
         <div ref={activeRef} className={inChain ? 'th-active' : undefined}>
         <div className="sender">
@@ -134,7 +138,7 @@ export default function Reader() {
             )}
           </div>
         )}
-        <MailBody m={m} key={m.id} />
+        <MailBody m={m} key={m.id} onSubjectChange={onSubjectChange} />
         </div>
         {after.map((x) => <ThreadItem key={x.id} x={x} />)}
       </div>
@@ -550,7 +554,7 @@ const REPLY_LANG_EN: Record<string, string> = { en: 'English', zh: 'Chinese', it
 
 const REMOTE_RE = /<img[^>]+src\s*=\s*["']?\s*https?:|url\(\s*["']?\s*https?:/i
 
-function MailBody({ m }: { m: MsgFull }) {
+function MailBody({ m, onSubjectChange }: { m: MsgFull; onSubjectChange?: (id: number, text: string | null) => void }) {
   const s = useApp()
   const frame = useRef<HTMLIFrameElement>(null)
   const [allowRemote, setAllowRemote] = useState(false)
@@ -567,7 +571,18 @@ function MailBody({ m }: { m: MsgFull }) {
   const hasRemote = useMemo(() => REMOTE_RE.test(m.html), [m.html])
   const doc = useMemo(() => (m.html ? mailDoc(m.html, allowRemote) : ''), [m.html, allowRemote])
   // 换邮件或正文重新载入（显示图片）后，译文状态作废
-  useEffect(() => { origs.current = []; docVer.current++; setTr({ busy: false, on: false, err: '' }) }, [m.id, doc])
+  useEffect(() => {
+    origs.current.forEach(({ n, t }) => { n.nodeValue = t })
+    origs.current = []
+    docVer.current++
+    setPlain(null)
+    setTr({ busy: false, on: false, err: '' })
+    onSubjectChange?.(m.id, null)
+    return () => {
+      docVer.current++
+      onSubjectChange?.(m.id, null)
+    }
+  }, [m.id, m.subject, doc, trLang, onSubjectChange])
 
   const acc = s.accounts.find((a) => a.id === m.accountId)
   const canTr = s.aiConfigured && acc?.aiAllowed !== false
@@ -578,11 +593,14 @@ function MailBody({ m }: { m: MsgFull }) {
       origs.current.forEach(({ n, t }) => { n.nodeValue = t })
       origs.current = []
       setPlain(null)
+      onSubjectChange?.(id, null)
       setTr({ busy: false, on: false, err: '' })
       return
     }
     setTr({ busy: true, on: false, err: '' })
     const snapVer = docVer.current
+    const subjectItems = m.subject.trim() ? [m.subject.trim()] : []
+    let subject = m.subject
     try {
       if (m.html) {
         const d = frame.current?.contentDocument
@@ -595,24 +613,27 @@ function MailBody({ m }: { m: MsgFull }) {
           const t = n.nodeValue || ''
           if (t.trim()) nodes.push({ n: n as Text, t })
         }
-        if (!nodes.length) throw new Error(L('没有可翻译的文字', 'Nothing to translate'))
-        const out = await api.aiTranslate(id, trLang, nodes.map((x) => x.t.trim()))
+        if (!nodes.length && !subjectItems.length) throw new Error(L('没有可翻译的文字', 'Nothing to translate'))
+        const out = await api.aiTranslate(id, trLang, [...subjectItems, ...nodes.map((x) => x.t.trim())])
         if (curId.current !== id || docVer.current !== snapVer) return
+        if (subjectItems.length) subject = out[0] ?? m.subject
         nodes.forEach(({ n, t }, i) => {
           const lead = t.match(/^\s*/)![0]
           const trail = t.match(/\s*$/)![0]
-          n.nodeValue = lead + (out[i] ?? t.trim()) + trail
+          n.nodeValue = lead + (out[i + subjectItems.length] ?? t.trim()) + trail
         })
         origs.current = nodes
       } else {
         const lines = m.text.split('\n')
         const idxs = lines.map((l, i) => (l.trim() ? i : -1)).filter((i) => i >= 0)
-        if (!idxs.length) throw new Error(L('没有可翻译的文字', 'Nothing to translate'))
-        const out = await api.aiTranslate(id, trLang, idxs.map((i) => lines[i].trim()))
+        if (!idxs.length && !subjectItems.length) throw new Error(L('没有可翻译的文字', 'Nothing to translate'))
+        const out = await api.aiTranslate(id, trLang, [...subjectItems, ...idxs.map((i) => lines[i].trim())])
         if (curId.current !== id || docVer.current !== snapVer) return
-        idxs.forEach((i, k) => { lines[i] = out[k] ?? lines[i] })
+        if (subjectItems.length) subject = out[0] ?? m.subject
+        idxs.forEach((i, k) => { lines[i] = out[k + subjectItems.length] ?? lines[i] })
         setPlain(lines.join('\n'))
       }
+      onSubjectChange?.(id, subject)
       setTr({ busy: false, on: true, err: '' })
     } catch (err) {
       if (curId.current === id && docVer.current === snapVer) setTr({ busy: false, on: false, err: errText(err) })
