@@ -1,0 +1,34 @@
+{
+    "version": "0.4.0",
+    "description": "Multi-account desktop email client with built-in AI (bring your own API key)",
+    "homepage": "https://github.com/ekoouu/kojoomail",
+    "license": "AGPL-3.0-only",
+    "notes": [
+        "Mail, settings and to-dos are kept in the persisted data folder.",
+        "Mail passwords and API keys stay in Windows Credential Manager, not in that folder.",
+        "Needs the Microsoft WebView2 runtime (built into Windows 11)."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/ekoouu/kojoomail/releases/download/v0.4.0/KojooMail_0.4.0_x64-portable.zip",
+            "hash": "d52937fa38171b8a63f96d6656667848531cfbf48df65c76d9e96816a0789a29"
+        }
+    },
+    "shortcuts": [
+        [
+            "kojoomail.exe",
+            "Kojoo Mail"
+        ]
+    ],
+    "persist": "data",
+    "checkver": {
+        "github": "https://github.com/ekoouu/kojoomail"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/ekoouu/kojoomail/releases/download/v$version/KojooMail_$version_x64-portable.zip"
+            }
+        }
+    }
+}
