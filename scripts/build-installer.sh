@@ -12,3 +12,8 @@ node node_modules/vite/bin/vite.js build
 node node_modules/@tauri-apps/cli/tauri.js build ${NO_UPDATER:+--config "$NO_UPDATER"}
 T="${CARGO_TARGET_DIR:-$(sed -n 's/^target-dir *= *"\(.*\)"/\1/p' src-tauri/.cargo/config.toml 2>/dev/null)}"
 ls -la "${T:-src-tauri/target}/release/bundle/nsis/"
+# 便携版（免安装）的压缩包：同一个程序 + 记号文件，Scoop 装的也是它
+VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+mkdir -p "${T:-src-tauri/target}/release/bundle/portable"
+PY="$(command -v py || command -v python3 || command -v python)"
+"$PY" scripts/make-portable.py "${T:-src-tauri/target}/release/kojoomail.exe" "$VER" "${T:-src-tauri/target}/release/bundle/portable/KojooMail_${VER}_x64-portable.zip"

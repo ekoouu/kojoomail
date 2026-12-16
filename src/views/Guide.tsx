@@ -33,7 +33,7 @@ function GuideZh() {
         <h2 className="gh">三步上手</h2>
         <div className="group sq">
           <Step n={1} title="添加邮箱">第一次用时直接点欢迎页右边的邮箱；以后在设置（左下角齿轮）→ 账号 → 添加账号。不同邮箱的登录方式不一样，见下面「添加邮箱」。</Step>
-          <Step n={2} title="填 AI 密钥（可选）">设置 → AI 与模型，先选服务商（DeepSeek、通义千问、Kimi、OpenAI、自建或中转站的 New API，或其他兼容接口），点「获取密钥」去那家网站开一个，回来粘贴保存，再点「测试连接」。费用由那家服务按用量收。不填也能正常收发信，只是没有 AI 批注。</Step>
+          <Step n={2} title="填 AI 密钥（可选）">设置 → AI 与模型 →「添加模型服务」，先选服务商（DeepSeek、通义千问、Kimi、OpenAI、自建或中转站的 New API，或其他兼容接口），点「获取密钥」去那家网站开一个，回来粘贴保存，再点「测试连接」。费用由那家服务按用量收。可以配好几家：排在前面的优先用，它连不上或报错时自动换下一家；哪家暂时不想用，关掉它的开关就行，不用删。不配也能正常收发信，只是没有 AI 批注。</Step>
           <Step n={3} title="给每个邮箱选常用分类">设置 → 账号 → 常用分类。比如外贸邮箱选「询盘」，订阅邮箱选「订阅」，收账单的选「账单」。邮件列表上方的分类页签会把它们排在最前面；别的分类有邮件时也会自动出现。</Step>
         </div>
       </section>
@@ -72,6 +72,7 @@ function GuideZh() {
           <Item k="一键已读">列表右上角的 ✓：把当前列表里的未读全部标为已读（只算你正在看的账号、文件夹、页签；搜索时不显示），点错了可以撤销。</Item>
           <Item k="搜索">{keyText('Ctrl K')} 或 /，可搜主题、联系人、已下载正文与附件文件名（支持 1–2 字中文短词）。搜索结果上方有「有附件 / 未读 / 时间范围 / 邮箱」筛选胶囊；要找还没同步到本机的旧邮件，点「在服务器上搜」（每个账号最多拉回 40 封邮件头）。</Item>
           <Item k="新邮件通知">点击系统弹出的新邮件通知会直接唤醒主窗口并打开那封邮件；若当时正开着写信窗口，会先自动最小化到底部草稿条，不丢内容。</Item>
+          <Item k="调整宽度">侧栏和邮件列表右边的分隔线可以左右拖动调整宽度，双击分隔线恢复默认。宽度记在这台电脑上。</Item>
         </div>
       </section>
 
@@ -94,7 +95,9 @@ function GuideZh() {
           <Item k="签名">设置 → 账号里每个邮箱单独写，写邮件时自动加在正文后面（回复时在引用的原邮件前面）。写信时它排好版显示在正文下方，不在编辑框里：要改回设置里改，换发件邮箱签名跟着换；某一封不想带，点签名右上角的「这封不带」。和正文一样支持 Markdown：**加粗**、[文字](网址)，点「预览」看发出去的样子。放 logo 点「插入图片」从电脑上选一张：会自动缩到签名合适的大小，输入框里显示成 sig-image-1a2b3c4d 这样的短名字，改它后面 width 的数字调大小；图片跟着邮件一起发出去，对方不用点「显示图片」就能看到。也能直接写 HTML 调颜色和排版，比如 {'<span style="color:#C63E1F">文字</span>'}、{'<font color="#1B4A80">文字</font>'} 和表格。为了安全只放行排版用的标签和样式：脚本、表单、iframe、定位和动画、CSS 里的 url() 都会被删掉。块级 HTML 要单独成段：前后各空一行，中间不留空行。</Item>
           <Item k="历史邮件">新加的邮箱默认只下载最近 60 天、每个文件夹最多 800 封，更早的留在服务器上，在这里看不到也搜不到。想要更多，到设置 → 账号里点开那个邮箱，把「历史邮件」改成半年、一年或全部：会在后台一批一批往回补，补的时候照常收发信。补下来的只有发件人、标题这些信息，正文点开才下载；旧邮件不弹提醒、不跑邮件规则、不自动做 AI 分析。范围越大占的空间越多；改小不会删掉已经下载的。只补同步过的文件夹：自己建的文件夹要先点开过一次。</Item>
           <Item k="附件">读信时点图片附件（PNG/JPG/GIF/WebP 等，不含 SVG）会在内置灯箱中直接预览，支持左右切换、缩放、Esc 关闭；点其他附件用电脑上的默认程序打开，旁边的下载按钮存到「下载」文件夹。多个附件时可点「全部保存」一次存进选定文件夹（重名自动加序号）。程序、脚本这类文件（.exe、.bat 等）不直接打开，要先保存。</Item>
+          <Item k="调整收件人">在收件人、抄送、密送里右键某个地址，可以把它移到另外两栏，不用删掉重输。</Item>
           <Item k="撤销发送">点发送后有几秒可以撤销（秒数在设置 → 通知与隐私里改），撤销后回到编辑状态，附件、抄送都还在。</Item>
+          <Item k="重新编辑">在「已发送」里右键一封邮件（或打开后点右上角「更多」）→「重新编辑」，会照原来的收件人、抄送、主题和正文新开一封来改，改完当新邮件发出，原来那封不动。正文按纯文字带过来；签名已经在正文里，不会再加一份；附件和密送人不会带过来，需要的话重新添加。</Item>
           <Item k="草稿">写到一半关掉会自动存草稿，在左侧「草稿」里继续写。</Item>
           <Item k="待办">AI 从邮件里提取的事情会进「待办」，也可以自己加；有日期的会排进「今天 / 本周」。勾掉就算完成。右上角「清除」可以一次清掉已完成的、AI 自动生成的，或全部待办。不想让 AI 往里加，在设置 → AI 与模型 关掉「从邮件里自动生成待办」。</Item>
         </div>
@@ -113,6 +116,7 @@ function GuideZh() {
         <h2 className="gh">后台和隐私</h2>
         <div className="group sq">
           <Item k="关掉窗口">{IS_MAC ? '关掉窗口后程序还在后台收信，新邮件照样提醒；点 Dock 图标重新打开。要彻底退出按 ⌘Q。Dock 图标上的数字是收件箱里没读的邮件数。新邮件通知带提示音，不想要可以在 设置 → 通知与隐私 里关掉「新邮件提示音」。' : '默认缩到右下角托盘，新邮件照样提醒。要彻底退出：托盘图标右键 → 退出。'}</Item>
+          <Item k="打开时验证密码">设置 → 通用里可以设一个密码：启动时、窗口关掉再打开时要先输对才看得到邮件，锁着的时候新邮件通知也不显示发件人和主题。它防的是别人顺手点开你的邮箱；邮件在硬盘上并没有加密，能直接翻这台电脑硬盘的人防不住。忘了密码：锁定画面上点「忘了密码？」，照里面写的办法把锁去掉，邮件和账号不受影响。</Item>
           <Item k="资源">每个邮箱只保持一条连接，有新邮件服务器会推送，不轮询；空闲时几乎不占 CPU。开机自启默认关，在设置 → 通用里开。</Item>
           <Item k="数据在哪">邮件缓存只在这台电脑；密码、授权码、AI 密钥存在{VAULT}（系统加密）。AI 用的是你自己的密钥，邮件只发给你配置的模型服务。</Item>
           <Item k="备份与迁移">在 设置 → 关于 → 备份与迁移 中，可以用自定义密码导出 / 导入加密配置备份（.kjm-backup，含设置、账号、邮件规则、发票项目，可选是否含密码与 AI 密钥；导入时自动跳过已存在的同邮箱账号）。也可以把本地 .eml 文件（或文件夹）通过 IMAP 上传导入到指定邮箱的文件夹中。</Item>
@@ -125,7 +129,7 @@ function GuideZh() {
         <div className="group sq">
           <Item k="账号无法同步">左侧账号下面出现「授权失效，点此修复」或「连接出错」时点它：密码或授权码改过就填新的；一键登录的账号点「重新登录」。网络问题会自动重连，重连期间那个账号下面会显示「网络断开，正在重连」。Mac 上出现「读不到保存的密码」时，密码没有丢：系统弹出「Kojoo Mail 想要使用钥匙串」就输入开机密码并点「始终允许」（更新后可能会问一次），没看到弹窗就点开那个账号按「立即重试」。</Item>
           <Item k="Gmail 连不上">确认代理软件开着，并且设置成了系统代理；或者在 设置 → 通用 → 代理 里选「自定义」填代理地址。选了自定义后代理没开会直接提示连不上代理。</Item>
-          <Item k="没有 AI 批注">设置 → AI 与模型 →「测试连接」看看密钥和模型名能不能用（模型名不对时，在「模型分工」里点输入框从列表里选）；也可能是今天的自动分析额度用完了，打开邮件点「让 AI 分析」。</Item>
+          <Item k="没有 AI 批注">设置 → AI 与模型，点开那一家看右边的状态，再点「测试连接」看看密钥和模型名能不能用（模型名不对时，点模型的输入框从列表里选）。常出问题的话再加一家备用的，前面那家不行时会自动换过去；也可能是今天的自动分析额度用完了，打开邮件点「让 AI 分析」。</Item>
           <Item k="更新">有新版本时右下角会出现一张卡片，写着这一版改了什么。点「更新并重启」就在后台下载，下载时可以照常用，装好后自动重启；点「以后再说」先收起来，不影响使用，过几天再提醒。也可以在设置 → 关于点「检查更新」。更新包有签名校验，不是官方发布的装不上。</Item>
           <Item k="其他问题">设置 → 关于 →「导出诊断信息」，把「下载」文件夹里生成的文件发给开发者。里面是连接和发信记录，邮箱地址已打码，不含密码和邮件内容。</Item>
         </div>
@@ -142,7 +146,7 @@ function GuideEn() {
         <h2 className="gh">Get started in three steps</h2>
         <div className="group sq">
           <Step n={1} title="Add your mailboxes">The first time, click a mailbox on the right of the welcome page. Later, go to Settings (the gear at the bottom left) → Accounts → Add account. Each provider signs in differently; see "Adding mailboxes" below.</Step>
-          <Step n={2} title="Add an AI key (optional)">Go to Settings → AI & models and pick a provider (DeepSeek, Qwen, Kimi, OpenAI, a self-hosted or relay New API, or any other compatible API). Click "Get key" to create one on their site, paste it back, save, then click "Test connection". The provider bills you by usage. Without a key, mail works normally; you just don't get AI notes.</Step>
+          <Step n={2} title="Add an AI key (optional)">Go to Settings → AI & models → "Add an AI service" and pick a provider (DeepSeek, Qwen, Kimi, OpenAI, a self-hosted or relay New API, or any other compatible API). Click "Get key" to create one on their site, paste it back, save, then click "Test connection". The provider bills you by usage. You can set up several: the one listed first is used first, and when it is unreachable or returns an error the next one takes over automatically. To stop using one for a while, turn off its switch; no need to remove it. Without any, mail works normally; you just don't get AI notes.</Step>
           <Step n={3} title="Pick favorite categories for each mailbox">Settings → Accounts → Favorite categories. For example, pick "Inquiry" for a sales mailbox, "Newsletter" for a subscriptions mailbox and "Bill" for the one that gets bills. They come first in the category tabs above the mail list; other categories show up automatically when they have mail.</Step>
         </div>
       </section>
@@ -181,6 +185,7 @@ function GuideEn() {
           <Item k="Mark all as read">The ✓ at the top right of the list marks every unread email in the current list as read (only the account, folder and tab you're looking at; hidden while searching). You can undo it.</Item>
           <Item k="Search">{keyText('Ctrl K')} or /. Searches subjects, contacts, downloaded bodies and attachment filenames (including 1–2 character terms). Use the filter chips above search results (Attachment, Unread, time range, account), or click "Search server" to fetch up to 40 older matching headers per account.</Item>
           <Item k="Notifications">Click a system new-mail notification to bring Kojoo Mail to the front and jump straight to that email. An open compose window is minimized to the draft dock instead of discarded.</Item>
+          <Item k="Resize panes">Drag the divider on the right of the sidebar or the email list to change its width; double-click the divider to reset it. The widths are remembered on this computer.</Item>
         </div>
       </section>
 
@@ -203,7 +208,9 @@ function GuideEn() {
           <Item k="Signature">Set one per mailbox in Settings → Accounts; it's added after your message in the emails you write (above the quoted email in replies). While composing it appears formatted below the body, outside the editing box: change it in Settings, it follows the sending account, and "Leave it off this email" at its top right skips it once. Like the body, it supports Markdown: **bold**, [text](link). Click "Preview" to see how it will look when sent. For a logo click "Insert image" and pick a file: it's resized to fit a signature and shows up in the box as a short name like sig-image-1a2b3c4d; change the width number after it to resize. The image travels inside the email, so recipients see it without clicking "show images". You can also write HTML for colors and layout, such as {'<span style="color:#C63E1F">text</span>'}, {'<font color="#1B4A80">text</font>'} and tables. For safety only layout tags and styles are kept: scripts, forms, iframes, positioning and animation, and url() in CSS are all removed. Keep block-level HTML in its own block: a blank line before and after, and none inside.</Item>
           <Item k="Mail history">A newly added mailbox only downloads the last 60 days, up to 800 emails per folder; older mail stays on the server and can't be seen or searched here. For more, go to Settings → Accounts, open that mailbox and change "Mail history" to 6 months, 1 year or All: older mail is downloaded in the background in batches, and you can send and receive as usual meanwhile. Only senders, subjects and similar details are downloaded; bodies load when you open an email. Older mail doesn't trigger notifications, mail rules or automatic AI analysis. A longer range uses more space; a shorter range keeps mail already downloaded. Only folders that have been synced are filled in: open a folder you created yourself once first.</Item>
           <Item k="Attachments">Click raster image attachments (PNG, JPG, GIF, WebP, etc. — never inline SVG) to preview them in the built-in lightbox with prev/next, zoom and Esc. Other attachments open with your default app, and the download button saves to Downloads. With multiple attachments, click "Save all" to save them into a folder (duplicates are auto-numbered). Programs and scripts (.exe, .bat and so on) aren't opened directly; save them first.</Item>
+          <Item k="Move recipients">Right-click an address in To, Cc or Bcc to move it to another field without retyping.</Item>
           <Item k="Undo send">After clicking Send you have a few seconds to undo (set the seconds in Settings → Notifications & privacy). Undo brings you back to editing with attachments and Cc intact.</Item>
+          <Item k="Edit as new">In Sent, right-click an email (or open it and click More at the top right) → "Edit as new". A new email opens with the same recipients, Cc, subject and text for you to change and send; the original stays as it is. The body comes over as plain text; your signature is already in it and isn't added again. Attachments and Bcc aren't carried over, so add them again if needed.</Item>
           <Item k="Drafts">Close an email halfway and it's saved as a draft; continue it under Drafts on the left.</Item>
           <Item k="To-dos">Things AI pulls out of your email go into To-dos, and you can add your own. Ones with a date are grouped into Today / This week. Tick one to mark it done. "Clear" at the top right removes completed ones, AI-generated ones, or everything in one go. To stop AI adding any, turn off "Create to-dos from emails" under Settings → AI &amp; models.</Item>
         </div>
@@ -222,6 +229,7 @@ function GuideEn() {
         <h2 className="gh">Background and privacy</h2>
         <div className="group sq">
           <Item k="Closing the window">{IS_MAC ? 'After you close the window the app keeps receiving mail in the background and still notifies you; click the Dock icon to reopen it. Press ⌘Q to quit completely. The number on the Dock icon is the unread count of your inbox. New mail notifications play a sound; turn off "New mail sound" in Settings → Notifications & privacy if you don\'t want it.' : 'By default it goes to the tray at the bottom right and still notifies you of new mail. To quit completely: right-click the tray icon → Quit.'}</Item>
+          <Item k="Password on open">In Settings → General you can set a password: it's asked when the app starts and when its window is reopened after being closed, and while locked, new-mail notifications hide the sender and subject. It keeps someone from casually opening your mail. Mail isn't encrypted on disk, so it doesn't stop a person who can read this computer's drive. Forgot it? Click "Forgot the password?" on the lock screen and follow the steps to remove the lock; your mail and accounts aren't affected.</Item>
           <Item k="Resources">Each mailbox keeps a single connection and the server pushes new mail, so nothing polls; CPU use is close to zero when idle. Start at login is off by default; turn it on in Settings → General.</Item>
           <Item k="Where data lives">Mail is cached on this computer only. Passwords, app passwords and AI keys are stored in {VAULT} (encrypted by the system). AI uses your own key, and email only goes to the model service you configured.</Item>
           <Item k="Backup & migration">Under Settings → About → Backup &amp; migration, export or import a password-encrypted backup (.kjm-backup) of settings, accounts, mail rules and invoice projects (optionally including passwords and your AI key; existing accounts with the same email are skipped). You can also import local .eml files (or a folder) directly into any account folder via IMAP.</Item>
@@ -234,7 +242,7 @@ function GuideEn() {
         <div className="group sq">
           <Item k="Account won't sync">When "Sign-in expired, click to fix" or "Connection error" appears under an account on the left, click it: enter the new password or app password if it changed; for one-click sign-in accounts, click "Sign in again". Network problems reconnect automatically; meanwhile that account shows "Offline, reconnecting" underneath. On a Mac, "Can't read the saved password" does not mean the password is gone: when macOS asks whether Kojoo Mail may use the keychain, enter your login password and choose Always Allow (it may ask once after an update); if no prompt shows, open that account and click "Retry now".</Item>
           <Item k="Gmail won't connect">Make sure your proxy app is running and set as the system proxy, or choose Custom under Settings → General → Proxy and enter its address. With Custom, you get a clear error if the proxy isn't running.</Item>
-          <Item k="No AI notes">Settings → AI & models → "Test connection" to check that the key and model name work (if the model name is wrong, click the field under "Model roles" and pick from the list). Today's automatic analysis limit may also be used up; open the email and click "Analyze with AI".</Item>
+          <Item k="No AI notes">Go to Settings → AI & models, open the service to see its status on the right, then click "Test connection" to check that the key and model name work (if the model name is wrong, click the model field and pick from the list). If it fails often, add a second service as a standby; it takes over automatically when the first one fails. Today's automatic analysis limit may also be used up; open the email and click "Analyze with AI".</Item>
           <Item k="Updates">When a new version is out, a card appears at the bottom right with what changed. Click "Update and restart" to download in the background (keep working meanwhile); the app restarts once it's installed. Click "Later" to put it away; nothing else changes, and it reminds you again in a few days. You can also click "Check for updates" in Settings → About. Updates are signature-checked, so unofficial builds won't install.</Item>
           <Item k="Other problems">Settings → About → "Export diagnostics", then send the file it creates in your Downloads folder to the developer. It contains connection and sending logs with email addresses masked, and no passwords or mail content.</Item>
         </div>

@@ -438,6 +438,66 @@ impl Store {
         Ok(())
     }
 
+    /// 把服务器上还没办完的移动撤回去：占位（uid<0）挪回原文件夹、恢复原编号，之后同步按服务器实际情况对账。
+    /// only = 只撤这几封；None = 全部（启动时：上次退出时没办完的）。
+    /// 一封撤不回去只跳过那一封并记日志，绝不往外报错：启动时这里一报错，整个程序就打不开，而且每次打开都一样
+    pub fn undo_moves(&self, only: Option<&[i64]>) {
+        let rows: Vec<(i64, i64, i64)> = (|| -> Result<Vec<(i64, i64, i64)>> {
+            let mut q = self.conn.prepare("SELECT id, orig_folder, orig_uid FROM messages WHERE uid<0 AND orig_folder IS NOT NULL")?;
+            let v = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0))))?.filter_map(|x| x.ok()).collect();
+            Ok(v)
+        })()
+        .unwrap_or_default();
+        for (id, folder, uid) in rows {
+            if only.is_some_and(|o| !o.contains(&id)) {
+                continue;
+            }
+            let r = (|| -> Result<()> {
+                let folder_ok: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?)", [folder], |r| r.get(0))?;
+                if !folder_ok || uid <= 0 {
+                    // 原文件夹已经没了，或者原编号记坏了：没有地方可回。删掉这个占位，信在服务器上哪儿，同步时会按那儿拉回来
+                    return self.delete_messages(&[id]);
+                }
+                // 原处已经有同一个编号的另一行，直接挪回会撞上「同一文件夹编号不能重复」
+                let dup: Option<(i64, String, bool)> =
+                    self.conn.query_row("SELECT id, msgid, has_body FROM messages WHERE folder_id=? AND uid=? AND id<>?", params![folder, uid, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+                let Some((dup, dup_msgid, dup_body)) = dup else {
+                    self.conn.execute("UPDATE messages SET folder_id=orig_folder, uid=orig_uid, orig_folder=NULL, orig_uid=NULL WHERE id=?", [id])?;
+                    return Ok(());
+                };
+                let (msgid, body): (String, bool) = self.conn.query_row("SELECT msgid, has_body FROM messages WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                if msgid.trim().is_empty() || msgid != dup_msgid {
+                    // 那是另一封信（服务器重建过文件夹，编号重新排了），或者没法证明是同一封（没有 Message-ID：两个空的不算相同）：
+                    // 原处已经不是这封的位置——硬挪回去，本机会把这封当成服务器上那一封，以后删它删掉的是另一封。
+                    // 那一行不动，占位删掉，这封现在在服务器的哪儿，同步时按那儿拉回来
+                    return self.delete_messages(&[id]);
+                }
+                // 同一封信的两行（旧版本在移动没办完时把它又拉了一遍）：留一行。一般留占位这一行（正文、AI 批注、待办都在它身上）；
+                // 只有它没正文、重复的那行反而有（用户点开过）才留那一行。另一行身上的待办、AI 批注先挪过来再删，整个放在一个事务里
+                let (keep, drop) = if !body && dup_body { (dup, id) } else { (id, dup) };
+                let own = self.conn.is_autocommit();
+                if own {
+                    self.conn.execute_batch("BEGIN")?;
+                }
+                let r = (|| -> Result<()> {
+                    self.conn.execute("UPDATE todos SET msg_id=? WHERE msg_id=?", params![keep, drop])?;
+                    self.conn.execute("UPDATE ai SET msg_id=?1 WHERE msg_id=?2 AND NOT EXISTS(SELECT 1 FROM ai WHERE msg_id=?1)", params![keep, drop])?;
+                    self.delete_messages(&[drop])?;
+                    // 留下的是占位就挪回原处；留下的是原处那一行就不用动（占位已经删了）
+                    self.conn.execute("UPDATE messages SET folder_id=orig_folder, uid=orig_uid, orig_folder=NULL, orig_uid=NULL WHERE id=? AND uid<0 AND orig_folder IS NOT NULL", [keep])?;
+                    Ok(())
+                })();
+                if own {
+                    self.conn.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+                }
+                r
+            })();
+            if let Err(e) = r {
+                crate::applog::warn(&format!("有一封没办完的移动撤不回去，先跳过：{e}"));
+            }
+        }
+    }
+
     pub fn delete_messages(&self, ids: &[i64]) -> Result<()> {
         // 一个事务里删完（几万行时比逐行自动提交快得多）；外层已经开了事务就沿用
         let own = self.conn.is_autocommit();
@@ -476,6 +536,27 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// 新账号用的编号：永远比用过的都大，删掉的账号的编号不再给别人用。
+/// 库是让它自己取「现有最大的 + 1」的：删掉编号最大的账号马上再加一个，新账号就顶了旧编号——
+/// 旧账号还没停下来的同步会把它的文件夹、邮件写进新账号，系统里没删干净的旧密码也会被新账号拿去登录。
+/// 用过的最大编号记在 settings 里（不改表结构）；conn 可以是事务
+pub fn next_account_id(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    let used: i64 = conn.query_row("SELECT IFNULL(MAX(id),0) FROM accounts", [], |r| r.get(0))?;
+    let seq: i64 = conn.query_row("SELECT value FROM settings WHERE key='account_seq'", [], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let id = used.max(seq) + 1;
+    conn.execute("INSERT INTO settings(key, value) VALUES('account_seq', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [id.to_string()])?;
+    Ok(id)
+}
+
+/// 删账号时记一笔它的编号用过了（给升级前就加好的账号用：那时还没有 account_seq）
+pub fn retire_account_id(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES('account_seq', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+        [id.to_string()],
+    )?;
+    Ok(())
 }
 
 pub fn now() -> i64 {
@@ -549,6 +630,86 @@ mod migrate_tests {
         let d = std::env::temp_dir().join(format!("kjm-migrate-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// 移动没办完就退出：启动时要把占位挪回原处。几种挪不回去的情况都不能让程序打不开
+    #[test]
+    fn undo_moves_never_blocks_startup() {
+        let d = tmp("undo");
+        let st = Store::open(&d).unwrap();
+        st.conn
+            .execute_batch(
+                "INSERT INTO accounts(id, email, username, imap_host, imap_port, smtp_host, smtp_port, created) VALUES(1, 'a@test.invalid', 'a', 'h', 1, 'h', 1, 0);
+                 INSERT INTO folders(id, account_id, path, name, role) VALUES(1, 1, 'INBOX', 'INBOX', 'inbox'), (2, 1, 'Archive', 'Archive', 'archive');
+                 -- 10：正常的占位，原处空着
+                 INSERT INTO messages(id, account_id, folder_id, uid, subject, date, orig_folder, orig_uid) VALUES(10, 1, 2, -10, 'plain', 0, 1, 100);
+                 -- 11：原处已经被旧版本又拉了一遍（12 是那行只有邮件头的重复）
+                 INSERT INTO messages(id, account_id, folder_id, uid, msgid, subject, date, has_body, body_text, orig_folder, orig_uid) VALUES(11, 1, 2, -11, '<k@x>', 'kept', 0, 1, 'body', 1, 101);
+                 INSERT INTO messages(id, account_id, folder_id, uid, msgid, subject, date) VALUES(12, 1, 1, 101, '<k@x>', 'dup', 0);
+                 -- 19：原处有一行编号相同的（20），两行都没有 Message-ID：不能当成同一封
+                 INSERT INTO messages(id, account_id, folder_id, uid, subject, date, has_body, orig_folder, orig_uid) VALUES(19, 1, 2, -19, 'no id A', 0, 1, 1, 109);
+                 INSERT INTO messages(id, account_id, folder_id, uid, subject, date) VALUES(20, 1, 1, 109, 'no id B', 0);
+                 INSERT INTO todos(id, msg_id, account_id, text, created) VALUES(1, 12, 1, 'todo on the duplicate', 0);
+                 -- 15：原处那个编号现在是另一封信（16，Message-ID 不一样：服务器重建过文件夹）
+                 INSERT INTO messages(id, account_id, folder_id, uid, msgid, subject, date, orig_folder, orig_uid) VALUES(15, 1, 2, -15, '<a@x>', 'moved A', 0, 1, 105);
+                 INSERT INTO messages(id, account_id, folder_id, uid, msgid, subject, date) VALUES(16, 1, 1, 105, '<b@x>', 'different B', 0);
+                 -- 17：占位没正文，原处重复的那行（18）用户点开过、有正文
+                 INSERT INTO messages(id, account_id, folder_id, uid, msgid, subject, date, orig_folder, orig_uid) VALUES(17, 1, 2, -17, '<c@x>', 'no body', 0, 1, 107);
+                 INSERT INTO messages(id, account_id, folder_id, uid, msgid, subject, date, has_body, body_text) VALUES(18, 1, 1, 107, '<c@x>', 'has body', 0, 1, 'opened');
+                 -- 13：原编号记坏了（负数）
+                 INSERT INTO messages(id, account_id, folder_id, uid, subject, date, orig_folder, orig_uid) VALUES(13, 1, 2, -13, 'bad', 0, 1, -5);
+                 -- 14：不在这次要撤的名单里
+                 INSERT INTO messages(id, account_id, folder_id, uid, subject, date, orig_folder, orig_uid) VALUES(14, 1, 2, -14, 'other', 0, 1, 104);",
+            )
+            .unwrap();
+        let rows = |st: &Store| -> Vec<(i64, i64, i64)> {
+            let mut q = st.conn.prepare("SELECT id, folder_id, uid FROM messages ORDER BY id").unwrap();
+            let v = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect();
+            v
+        };
+        // 只撤点名的那几封
+        st.undo_moves(Some(&[10]));
+        assert_eq!(rows(&st), vec![(10, 1, 100), (11, 2, -11), (12, 1, 101), (13, 2, -13), (14, 2, -14), (15, 2, -15), (16, 1, 105), (17, 2, -17), (18, 1, 107), (19, 2, -19), (20, 1, 109)]);
+        // 启动时：全部撤。11 挪回去并顶掉重复的 12（正文留着），13 没处可回被删掉，14 正常挪回；
+        // 15 的原处现在是另一封信 16：16 不动、15 这个占位删掉；17 没正文、重复的 18 有：留 18；
+        // 19 和 20 都没有 Message-ID，证明不了是同一封：20 不动、19 这个占位删掉
+        st.undo_moves(None);
+        assert_eq!(rows(&st), vec![(10, 1, 100), (11, 1, 101), (14, 1, 104), (16, 1, 105), (18, 1, 107), (20, 1, 109)]);
+        // 重复那一行身上的待办挪到了留下的那一行，没有跟着丢
+        let todo_on: Option<i64> = st.conn.query_row("SELECT msg_id FROM todos WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(todo_on, Some(11));
+        let body: String = st.conn.query_row("SELECT body_text FROM messages WHERE id=11", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, "body");
+        let left: i64 = st.conn.query_row("SELECT COUNT(*) FROM messages WHERE uid<0 OR orig_folder IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn account_ids_are_never_reused() {
+        let d = tmp("accid");
+        let st = Store::open(&d).unwrap();
+        let add = |st: &Store, email: &str| -> i64 {
+            let id = next_account_id(&st.conn).unwrap();
+            st.conn.execute("INSERT INTO accounts(id, email, username, imap_host, imap_port, smtp_host, smtp_port, created) VALUES(?, ?, 'u', 'h', 1, 'h', 1, 0)", params![id, email]).unwrap();
+            id
+        };
+        // 升级前就有的账号（那时库自己取号，还没有 account_seq）
+        st.conn.execute_batch("INSERT INTO accounts(id, email, username, imap_host, imap_port, smtp_host, smtp_port, created) VALUES(1, 'a@x', 'u', 'h', 1, 'h', 1, 0), (2, 'b@x', 'u', 'h', 1, 'h', 1, 0)").unwrap();
+        // 删掉编号最大的老账号再加：不顶它的编号
+        retire_account_id(&st.conn, 2).unwrap();
+        st.conn.execute("DELETE FROM accounts WHERE id=2", []).unwrap();
+        assert_eq!(add(&st, "c@x"), 3);
+        // 新加的删掉再加：也不顶
+        st.conn.execute("DELETE FROM accounts WHERE id=3", []).unwrap();
+        assert_eq!(add(&st, "d@x"), 4);
+        // 删一个中间的，记的最大编号不会被改小
+        retire_account_id(&st.conn, 1).unwrap();
+        st.conn.execute("DELETE FROM accounts WHERE id IN (1, 4)", []).unwrap();
+        assert_eq!(add(&st, "e@x"), 5);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

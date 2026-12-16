@@ -110,10 +110,26 @@ async fn open(c: &SmtpCfg) -> Result<AsyncSmtpConnection> {
     Ok(conn)
 }
 
+/// 跟发信服务器打招呼（EHLO）时报的名字。默认是这台电脑的名字，但电脑名可以是中文、带下划线——
+/// 那不是合法的主机名，Gmail 等会直接回 501 拒绝：发不了信，连账号都加不上（GitHub #28）。
+/// 只有像样的主机名才用，否则报 127.0.0.1（规范允许的写法，各家都收）
+fn hello_name() -> ClientId {
+    match ClientId::default() {
+        ClientId::Domain(d) if hello_ok(&d) => ClientId::Domain(d),
+        ClientId::Domain(_) => ClientId::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+        other => other,
+    }
+}
+
+/// 能不能原样当 EHLO 的名字：只有英文字母、数字、连字符、点，每一段不以连字符开头结尾
+fn hello_ok(d: &str) -> bool {
+    !d.is_empty() && d.len() <= 253 && d.split('.').all(|p| !p.is_empty() && p.len() <= 63 && !p.starts_with('-') && !p.ends_with('-') && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
 /// 收欢迎语、加密（465 直连 TLS；其他端口必须 STARTTLS，不发明文）
 async fn handshake(c: &SmtpCfg, tcp: TcpStream) -> Result<AsyncSmtpConnection> {
     let peer = tcp.peer_addr()?;
-    let hello = ClientId::default();
+    let hello = hello_name();
     let conn = if c.tls && c.port == 465 {
         let cx = native_tls::TlsConnector::new().map_err(|e| anyhow!(tr!("TLS 初始化失败：{e}", "TLS setup failed: {e}")))?;
         let tls = tokio_native_tls::TlsConnector::from(cx).connect(&c.host, tcp).await.map_err(|e| anyhow!(tr!("发信服务器 TLS 握手失败：{e}", "TLS handshake with the outgoing server failed: {e}")))?;
@@ -347,6 +363,22 @@ pub async fn send(c: &SmtpCfg, o: &Outgoing, raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EHLO 的名字：中文、下划线、空的电脑名不能原样报出去（GitHub #28：Gmail 回 501）
+    #[test]
+    fn hello_name_must_be_a_real_hostname() {
+        for ok in ["DESKTOP-7QK2", "eko-mac.local", "host1", "a.b-c.example.com"] {
+            assert!(hello_ok(ok), "{ok}");
+        }
+        for bad in ["一柯的电脑", "DESKTOP_01", "my pc", "", "-lead", "trail-", "a..b", "café"] {
+            assert!(!hello_ok(bad), "{bad}");
+        }
+        // 不管这台机器叫什么，报出去的一定是能上线的写法
+        match hello_name() {
+            ClientId::Domain(d) => assert!(hello_ok(&d)),
+            other => assert_eq!(other.to_string(), "[127.0.0.1]"),
+        }
+    }
 
     /// 内嵌图片：换成 cid、同一张只带一份、不认识的和解不开的原样留着；组出来的信自己能读回来
     #[test]

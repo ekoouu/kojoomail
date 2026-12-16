@@ -5,8 +5,11 @@ import { EN, L, syncLang } from './lib/i18n'
 
 /** 点了发送、还在可撤销倒计时里的邮件数：这时不能重新加载界面（换语言） */
 export const pendingSends = { n: 0 }
+/** 点了发送、还没发完的草稿（撤销倒计时里的、正在交给服务器的）。这期间不能再从草稿箱打开它：
+ *  再点一次发送就是两封；改了内容的话，第一次发成功会按编号把草稿连刚改的一起删掉 */
+export const sendingDrafts = new Set<number>()
 /** 写信窗口当前活跃时的自动存草稿钩子：最小化/开新邮件/更新前先替用户保存上一封 */
-export const composeSaver: { fn: null | ((silent?: boolean) => Promise<void>) } = { fn: null }
+export const composeSaver: { fn: null | ((silent?: boolean) => Promise<void>); /** 写信窗口此刻的内容（锁定时留一份在内存里，解锁后原样打开） */ snap: null | (() => { draft: DraftIn; draftId: number | null; base: MsgFull | null }) } = { fn: null, snap: null }
 
 export type View =
   | { kind: 'all'; accountId?: number }
@@ -24,6 +27,10 @@ export type Compose = {
   prefill?: { to?: string; subject?: string; body?: string; accountId?: number }
   /** 重新打开草稿 / 撤销发送：整封恢复（抄送、密送、附件、回复关系） */
   draft?: DraftIn
+  /** 「重新编辑」已发送的邮件：原邮件有几个附件没带过来，写信窗口提示一句 */
+  attNote?: number
+  /** 打开的这份内容还没存进草稿（锁定时留在内存里的那份）：一打开就当成改过的，马上存一次，直接关窗口也不会丢 */
+  dirty?: boolean
 }
 /** 右下角更新卡片的状态。ready 等用户点；downloading / installing 是点了「更新并重启」之后；error 可以再试 */
 export type UpdateState = { version: string; notes: string; phase: 'ready' | 'downloading' | 'installing' | 'error'; done: number; total: number; error: string }
@@ -49,6 +56,10 @@ type S = {
   version: string
   /** 程序自己的完整路径（设置页 MCP 配置片段用） */
   exePath: string
+  /** 便携版（免安装）：不显示开机自启，更新卡片改成去下载 */
+  portable: boolean
+  /** 数据实际放在哪个文件夹 */
+  dataDir: string
   /** 这个版本能用的一键登录 */
   oauth: string[]
   page: Page
@@ -223,6 +234,8 @@ export const useApp = create<S>((set, get) => ({
   aiUsedToday: 0,
   version: '',
   exePath: '',
+  portable: false,
+  dataDir: '',
   oauth: [],
   page: 'mail',
   settingsTab: 'general',
@@ -261,7 +274,7 @@ export const useApp = create<S>((set, get) => ({
     if (!opts?.skipLangReload && syncLang(b.lang)) return true
     const status: Record<number, Status> = {}
     for (const s of b.status) status[s.accountId] = s
-    set({ accounts: b.accounts, folders: b.folders, settings: b.settings, status, counts: b.counts, aiConfigured: b.aiConfigured, aiUsedToday: b.aiUsedToday, version: b.version, exePath: b.exePath ?? '', oauth: b.oauth, ready: true })
+    set({ accounts: b.accounts, folders: b.folders, settings: b.settings, status, counts: b.counts, aiConfigured: b.aiConfigured, aiUsedToday: b.aiUsedToday, version: b.version, portable: b.portable, dataDir: b.dataDir, exePath: b.exePath ?? '', oauth: b.oauth, ready: true })
     if (b.accounts.length) await get().loadList()
     return langChanged
   },
@@ -587,6 +600,10 @@ export const useApp = create<S>((set, get) => ({
   },
 
   openCompose: (mode, base = null, extra = {}) => {
+    if (mode === 'draft' && extra.draftId != null && sendingDrafts.has(extra.draftId)) {
+      get().toast(L('这封邮件正在发送。还在倒计时的话，点「撤销」可以拿回来改', 'This email is being sent. If the countdown is still running, click Undo to get it back'))
+      return
+    }
     const prev = get().compose
     const ticket = ++openComposeSeq
     const open = () => {
@@ -604,6 +621,12 @@ export const useApp = create<S>((set, get) => ({
   installUpdate: async (version) => {
     // 已经在确认 / 下载 / 安装：连点两下不再开第二次
     if (updateAsking || updateBusy(get().update)) return
+    // 便携版不能自己装（更新包是安装程序）：带用户去发布页下载新的压缩包
+    if (get().portable) {
+      api.openUrl('https://github.com/ekoouu/kojoomail/releases/latest').catch(() => {})
+      get().toast(L('便携版：下载新的 portable 压缩包，退出程序后解压覆盖（data 文件夹别删）。用 Scoop 装的运行 scoop update kojoomail', 'Portable build: download the new portable zip, quit the app, then extract it over the current files (keep the data folder). Installed with Scoop: scoop update kojoomail'), { ttl: 15000 })
+      return
+    }
     if (pendingSends.n > 0) {
       get().toast(L('有邮件正在发送，请等几秒发送完成后再更新', 'An email is still being sent. Wait a few seconds before updating'), { kind: 'err' })
       return

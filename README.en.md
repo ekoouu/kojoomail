@@ -116,7 +116,7 @@ Memory in Windows Task Manager (the author's daily setup, Windows 11, measured N
 
 ## Setting up AI
 
-Open Settings → AI & models, pick a provider and paste your own API key. Any OpenAI-compatible service works. DeepSeek, Qwen, Kimi and OpenAI are built-in presets; for any other compatible endpoint, including a model you host yourself, just enter its URL. There is a daily analysis limit that you can adjust.
+Open Settings → AI & models, pick a provider and paste your own API key. Any OpenAI-compatible service works. DeepSeek, Qwen, Kimi and OpenAI are built-in presets; for any other compatible endpoint, including a model you host yourself, just enter its URL. You can set up several services: the one listed first is used first, and when it is unreachable or returns an error the next one takes over automatically. To stop using one for a while, turn off its switch; there is no need to remove it. There is a daily analysis limit that you can adjust.
 
 Under "Custom instructions" you can describe your preferences, such as the tone of replies, how to address people and what to pay attention to. The AI takes them into account when it writes notes, drafts replies and follow-ups.
 
@@ -137,12 +137,22 @@ Get the latest version from **[Releases](https://github.com/ekoouu/kojoomail/rel
 | System | File |
 |---|---|
 | Windows 10/11 (64-bit) | `KojooMail_<version>_x64-setup.exe` |
+| Windows portable (no install, just extract) | `KojooMail_<version>_x64-portable.zip` |
 | macOS 11 or later (Apple silicon and Intel) | `KojooMail_<version>_universal.dmg` |
 | Linux (x86_64 AppImage, Preview) | `KojooMail_<version>_amd64.AppImage` |
 | Linux Debian / Ubuntu (x86_64, Preview) | `KojooMail_<version>_amd64.deb` |
 | Linux Fedora / RHEL / openSUSE (x86_64, Preview) | `KojooMail_<version>_x86_64.rpm` |
 
 On Windows and macOS, the app tells you when a new version is available, and one click updates it.
+
+On Windows you can also install with [Scoop](https://scoop.sh) (it installs the portable build):
+
+```powershell
+scoop bucket add kojoomail https://github.com/ekoouu/kojoomail
+scoop install kojoomail
+```
+
+The portable build keeps mail and settings in a `data` folder next to the app and writes nothing to system folders. To update, extract a newer zip over it (with Scoop: `scoop update kojoomail`). Mail passwords and AI keys still live in this computer's Credential Manager, not in the folder, so they need to be entered again after copying it to another PC.
 
 > Linux builds are an initial preview (built on Ubuntu 22.04 / glibc 2.35 for broad distro compatibility). Auto-update and one-click Gmail/Outlook OAuth aren't bundled yet—please sign in with a password or app password and share feedback in [#1](https://github.com/ekoouu/kojoomail/issues/1).
 > The macOS build isn't signed with an Apple Developer ID yet. The first time you open it, go to System Settings → Privacy & Security and click "Open Anyway".

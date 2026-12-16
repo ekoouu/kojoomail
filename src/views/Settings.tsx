@@ -7,6 +7,7 @@ import { pendingSends, useApp } from '../store'
 import { api, errText, FOCUS_CATS, type Account, type BackupSummary, type ImportEmlOut } from '../lib/api'
 import { ACCOUNT_COLORS, accountLabel, ago, fullTime, initials } from '../lib/format'
 import { MdView, Seg, Sheet, Switch } from '../ui'
+import { AiServices, COL } from './AiServices'
 import { GuideContent } from './Guide'
 import { Rules } from './Rules'
 import { folderName } from './Sidebar'
@@ -14,6 +15,7 @@ import { DATA_DIR, IS_MAC, TRAY, VAULT, keyText } from '../lib/platform'
 import { L, catLabel, plural, syncLang } from '../lib/i18n'
 import { foldImages, imageName, unfoldImages } from '../lib/md'
 import { signatureImage } from '../lib/sigimg'
+import { LockSettings } from './Lock'
 
 // 侧栏分组，和主界面侧栏一样带小标题
 const GROUPS: [string, [string, string, string][]][] = [
@@ -122,7 +124,7 @@ function General() {
       <section>
         <h2 className="gh">{L('启动与默认', 'Startup & defaults')}</h2>
         <div className="group sq">
-          <div className="gr"><div><div className="lbl">{L('开机自动启动', 'Start at login')}</div><div className="sub">{L(`启动后在${TRAY}里收信，不弹窗口`, `Receives mail in the ${TRAY} without opening a window`)}</div></div><Switch label={L('开机自动启动', 'Start at login')} on={st.autostart} onChange={(v) => save({ autostart: v })} /></div>
+          {!s.portable && <div className="gr"><div><div className="lbl">{L('开机自动启动', 'Start at login')}</div><div className="sub">{L(`启动后在${TRAY}里收信，不弹窗口`, `Receives mail in the ${TRAY} without opening a window`)}</div></div><Switch label={L('开机自动启动', 'Start at login')} on={st.autostart} onChange={(v) => save({ autostart: v })} /></div>}
           <div className="gr"><div><div className="lbl">{L(`关闭窗口时缩到${TRAY}`, `Keep running in the ${TRAY} when closed`)}</div><div className="sub">{L('继续收新邮件；要彻底退出，', 'Keeps receiving new mail. To quit completely, ')}{IS_MAC ? L('按 ⌘Q', 'press ⌘Q') : L('右键托盘图标选「退出」', 'right-click the tray icon and choose Quit')}</div></div><Switch label={L('关闭窗口时缩到托盘', `Keep running in the ${TRAY} when closed`)} on={st.closeToTray} onChange={(v) => save({ closeToTray: v })} /></div>
           {s.accounts.length > 1 && (
             <div className="gr"><span className="lbl">{L('默认发件账号', 'Default sending account')}</span>
@@ -133,6 +135,7 @@ function General() {
           )}
         </div>
       </section>
+      <LockSettings />
       <section>
         <h2 className="gh">{L('网络', 'Network')}</h2>
         <div className="group sq">
@@ -173,7 +176,9 @@ function Accounts() {
   }
   return (
     <>
-      <Head title={L('账号', 'Accounts')} lead={L('每个账号的名称、颜色、签名和登录密码。', 'Name, color, signature and sign-in for each account.')} />
+      <Head title={L('账号', 'Accounts')} lead={s.accounts.length > 1
+        ? L('每个账号的名称、颜色、签名和登录密码。每行右边的箭头可以调整账号的先后顺序，左侧栏跟着变。', 'Name, color, signature and sign-in for each account. Use the arrows on the right of each row to reorder accounts; the sidebar follows.')
+        : L('每个账号的名称、颜色、签名和登录密码。', 'Name, color, signature and sign-in for each account.')} />
       {s.accounts.length === 1 && <AccountCard a={s.accounts[0]} />}
       {s.accounts.length > 1 && (
         <section>
@@ -248,8 +253,8 @@ function AccountCard({ a, open = true, onToggle, onUp, onDown }: { a: Account; o
           <span className={`chev${open ? ' open' : ''}`}><Icon name="right" size={13} /></span>
         </button>
         <span className="acct-move">
-          <button className="btn link sm" disabled={!onUp} onClick={onUp} aria-label={L('上移', 'Move up')} title={L('上移', 'Move up')}><Icon name="up" size={13} /></button>
-          <button className="btn link sm" disabled={!onDown} onClick={onDown} aria-label={L('下移', 'Move down')} title={L('下移', 'Move down')}><Icon name="down" size={13} /></button>
+          <button className="tb" disabled={!onUp} onClick={onUp} aria-label={L('上移', 'Move up')} title={L('上移', 'Move up')}><Icon name="up" size={15} /></button>
+          <button className="tb" disabled={!onDown} onClick={onDown} aria-label={L('下移', 'Move down')} title={L('下移', 'Move down')}><Icon name="down" size={15} /></button>
         </span>
         </div>
       ) : <h2 className="gh row" style={{ gap: 6 }}><span className="dot" style={{ background: a.color }} />{a.email}</h2>}
@@ -298,7 +303,11 @@ function AccountCard({ a, open = true, onToggle, onUp, onDown }: { a: Account; o
         </div>
         <div className="gr"><span className="lbl" style={{ color: 'var(--accent-text)' }}>{L('删除这个账号', 'Remove this account')}</span>
           <button className="btn sm sq danger" onClick={async () => {
-            if (!await ask(L(`从 Kojoo Mail 里删除 ${a.email}？\n只删除这台电脑上的缓存，服务器上的邮件不受影响。`, `Remove ${a.email} from Kojoo Mail?\nOnly the copy on this computer is removed; mail on the server isn't affected.`))) return
+            // 草稿和待办只存在本机，删账号会一起没掉：有的话如实说清楚有几个
+            const n = await api.accountLocalOnly(a.id).catch(() => null)
+            const parts = n ? [n.drafts ? L(`${n.drafts} 封没发出去的草稿`, `${n.drafts} unsent ${n.drafts === 1 ? 'draft' : 'drafts'}`) : '', n.todos ? L(`${n.todos} 条没办的待办`, `${n.todos} open ${n.todos === 1 ? 'to-do' : 'to-dos'}`) : ''].filter(Boolean) : []
+            const lost = parts.length ? L(`\n\n注意：这个邮箱的 ${parts.join('、')}只存在这台电脑上，会一起删除，删了找不回来。`, `\n\nNote: this account's ${parts.join(' and ')} exist only on this computer and will be deleted for good.`) : ''
+            if (!await ask(L(`从 Kojoo Mail 里删除 ${a.email}？\n只删除这台电脑上的缓存，服务器上的邮件不受影响。${lost}`, `Remove ${a.email} from Kojoo Mail?\nOnly the copy on this computer is removed; mail on the server isn't affected.${lost}`))) return
             try { await api.removeAccount(a.id); await s.refreshMeta(); s.go({ kind: 'all' }) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
           }}>{L('删除', 'Remove')}</button>
         </div>
@@ -307,142 +316,14 @@ function AccountCard({ a, open = true, onToggle, onUp, onDown }: { a: Account; o
   )
 }
 
-// 常用的 OpenAI 兼容服务。模型名各家常改：这里只是建议值，保存密钥后输入框会列出这家实际提供的模型
-const AI_PRESETS: { id: string; name: string; base: string; models: [string, string, string]; keyUrl?: string; note: string }[] = [
-  { id: 'deepseek', name: 'DeepSeek', base: 'https://api.deepseek.com/v1', models: ['deepseek-v4-flash', 'deepseek-v4-pro', ''], keyUrl: 'https://platform.deepseek.com/api_keys', note: L('国内直连，按用量付费，价格低，日常分析够用', 'Pay as you go, low cost; plenty for everyday analysis') },
-  { id: 'qwen', name: L('通义千问（阿里云百炼）', 'Qwen (Alibaba Cloud Model Studio)'), base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', models: ['qwen-flash', 'qwen-plus', ''], keyUrl: 'https://bailian.console.aliyun.com/?tab=model#/api-key', note: L('国内直连，新账号有免费额度', 'Works in mainland China; new accounts get free quota') },
-  { id: 'kimi', name: L('Kimi（月之暗面）', 'Kimi (Moonshot AI)'), base: 'https://api.moonshot.cn/v1', models: ['', '', ''], keyUrl: 'https://platform.moonshot.cn/console/api-keys', note: L('国内直连；保存密钥后在下面「模型分工」里选模型', 'Works in mainland China; after saving the key, choose models under Model roles below') },
-  { id: 'openai', name: 'OpenAI', base: 'https://api.openai.com/v1', models: ['gpt-4.1-mini', 'gpt-4.1', ''], keyUrl: 'https://platform.openai.com/api-keys', note: L('国内需要系统代理才能连上', 'Needs a system proxy in mainland China') },
-  { id: 'newapi', name: L('New API / One API 网关', 'New API / One API gateway'), base: '', models: ['', '', ''], note: L('自建或中转站的 New API：填站点地址（会自动补 /v1），令牌在站点「令牌」页创建；保存后在下面选模型', 'Self-hosted or relay New API: enter the site address (/v1 is added automatically), create a token on its Tokens page, then pick models below') },
-  { id: 'custom', name: L('其他（OpenAI 兼容接口）', 'Other (OpenAI-compatible)'), base: '', models: ['', '', ''], note: L('填服务商给的接口地址（通常以 /v1 结尾）和模型名', "Enter the provider's API address (usually ending in /v1) and model names") },
-]
-const CUSTOM = AI_PRESETS[AI_PRESETS.length - 1]
-// 连接测试结果的前缀：显示颜色按它判断
-const TEST_OK = L('已连接', 'Connected')
-const TEST_FAIL = L('失败', 'Failed')
-
-/** AI 页右侧控件统一宽度：选择框、地址、密钥、模型名上下对齐 */
-const CTRL = 320
-// 窄窗口时一起缩（盖掉 .field.inset 默认的 max-width: 46%，否则输入框和选择框宽度不一样）
-const COL = { width: CTRL, maxWidth: '50%', flex: 'none' } as const
-
-const hostOf = (u: string) => { try { return new URL(u).host } catch { return u } }
-// New API 的 OpenAI 兼容接口在 /v1 下；用户常只填站点首页地址
-const withV1 = (u: string) => { try { const x = new URL(u); return x.pathname === '/' || x.pathname === '' ? `${x.origin}/v1` : u.replace(/\/+$/, '') } catch { return u } }
-
 function Ai() {
   const s = useApp()
   const st = s.settings!
-  const [key, setKey] = useState('')
-  const [hasKey, setHasKey] = useState<boolean | null>(null)
-  const [show, setShow] = useState(false)
-  const [test, setTest] = useState<string>('')
-  const [base, setBase] = useState(st.aiBase)
-  const [models, setModels] = useState({ aiModel: st.aiModel, aiModelFine: st.aiModelFine, aiModelBackup: st.aiModelBackup })
   const [custom, setCustom] = useState(st.aiCustom ?? '')
-  const [choices, setChoices] = useState<string[]>([])
-  // 以存下来的选择为准；早期没存选择的按地址猜
-  const preset = AI_PRESETS.find((p) => p.id === st.aiProvider) ?? AI_PRESETS.find((p) => p.base && p.base === st.aiBase) ?? (st.aiBase ? CUSTOM : undefined)
-  const loadChoices = () => api.aiModels().then(setChoices).catch(() => setChoices([]))
-  useEffect(() => { api.hasAiKey().then((k) => { setHasKey(k); if (k) loadChoices() }) }, [])
-  // 地址、模型、密钥齐了才算配好（和后端 ai::configured 一致）
-  const recheck = (k: boolean, b: string, m: string) => s.set({ aiConfigured: k && !!b.trim() && !!m.trim() })
-  const runTest = async () => {
-    setTest(L('测试中…', 'Testing…'))
-    try { const r = await api.aiTest(); setTest(`${TEST_OK} · ${r.model} · ${r.ms} ms`) } catch (e) { setTest(L(`失败：${errText(e)}`, `Failed: ${errText(e)}`)) }
-  }
-  const pick = async (id: string) => {
-    const p = AI_PRESETS.find((x) => x.id === id)!
-    if (p.id === preset?.id) return
-    // 换服务商：旧密钥是上一家的，不能发给新的一家
-    if (hasKey && !await ask(L(`换成 ${p.name}？之前保存的密钥是上一家服务商的，会一并清除，需要填这家的新密钥。`, `Switch to ${p.name}? The saved key belongs to the previous provider and will be removed; you'll need a key from this one.`))) return
-    if (hasKey) { await api.setAiKey(''); setHasKey(false); setChoices([]) }
-    const m = { aiModel: p.models[0], aiModelFine: p.models[1], aiModelBackup: p.models[2] }
-    setBase(p.base); setModels(m); setTest('')
-    await s.saveSettings({ aiProvider: p.id, aiBase: p.base, ...m })
-    recheck(false, p.base, m.aiModel)
-  }
-  const saveKey = async () => {
-    if (!base.trim()) { s.toast(L('先填接口地址', 'Enter the API address first'), { kind: 'err' }); return }
-    if (!hasKey) {
-      const n = s.accounts.filter((a) => a.aiAllowed).length
-      const auto = st.aiAuto && st.aiScope !== 'important'
-      const scope = auto ? L(`新到的邮件（${st.aiScope === 'all' ? '全部' : '跳过通知和广告'}）会自动`, `new mail (${st.aiScope === 'all' ? 'all of it' : 'skipping notifications and ads'}) is automatically sent`) : L('你手动点「让 AI 分析」、起草回复时会', 'when you click Analyze with AI or draft a reply, the email is sent')
-      const ok = await ask(L(`保存后 AI 开始工作：\n\n· ${scope}把发件人、主题和正文发到 ${hostOf(base)}，生成摘要、分类和待办\n· 涉及 ${n} 个邮箱，每天最多 ${st.aiDailyLimit} 封；可在本页「隐私与安全」里按邮箱关闭\n· 费用按这家服务的价格从你的账户扣，Kojoo Mail 不经手\n\n确定保存吗？`, `AI starts working once you save:\n\n· The sender, subject and body of ${scope} to ${hostOf(base)} to create summaries, categories and to-dos\n· Covers ${n} mailbox${n === 1 ? '' : 'es'}, up to ${st.aiDailyLimit} emails a day; turn it off per mailbox under Privacy & security on this page\n· Usage is billed to your account at this provider's prices; Kojoo Mail never handles payment\n\nSave?`))
-      if (!ok) return
-    }
-    try {
-      const ok = await api.setAiKey(key)
-      setKey(''); setHasKey(true); s.set({ aiConfigured: ok }); s.toast(L('密钥已保存', 'Key saved')); loadChoices(); runTest()
-    } catch (e) { s.toast(L(`密钥没保存上：${errText(e)}`, `Couldn't save the key: ${errText(e)}`), { kind: 'err' }) }
-  }
-  // 改了接口地址（换了主机）：旧密钥不能发给新地址，先问再清掉
-  const saveBase = async () => {
-    const b = preset?.id === 'newapi' ? withV1(base.trim()) : base.trim()
-    setBase(b)
-    if (b === st.aiBase) return
-    if (hasKey && hostOf(b) !== hostOf(st.aiBase)) {
-      if (!await ask(L(`接口地址换成了 ${hostOf(b) || '空'}，原来的密钥是上一个地址的，会一并清除，需要重新填。继续吗？`, `The API address changed to ${hostOf(b) || '(empty)'}. The saved key belongs to the old address and will be removed; you'll need to enter it again. Continue?`))) { setBase(st.aiBase); return }
-      await api.setAiKey(''); setHasKey(false); setChoices([]); setTest('')
-    }
-    await s.saveSettings({ aiBase: b })
-    recheck(hasKey === true && hostOf(b) === hostOf(st.aiBase), b, models.aiModel)
-  }
   return (
     <>
-      <Head title={L('AI 与模型', 'AI & models')} lead={L('用你自己的密钥，接你选的模型服务。密钥只加密保存在这台电脑上；不填就不用 AI，只按本地规则分类。', 'Use your own key with the model service you choose. The key is stored encrypted on this computer only. Without one, AI is off and mail is sorted by local rules.')} />
-      <section>
-        <h2 className="gh">{L('模型服务', 'Model service')}</h2>
-        <div className="group sq">
-          <div className="gr" style={{ minHeight: 52 }}>
-            <div>
-              <label className="lbl" htmlFor="ai-pv">{L('服务商', 'Provider')}</label>
-              {preset && <div className="sub">{preset.note}{preset.keyUrl && <> · <button className="btn link sm" style={{ height: 'auto', padding: 0, fontSize: 'inherit', verticalAlign: 'baseline', color: 'var(--navy)' }} onClick={() => api.openUrl(preset.keyUrl!)}>{L('获取密钥 ↗', 'Get a key ↗')}</button></>}</div>}
-            </div>
-            <select id="ai-pv" className="field" style={{ ...COL, height: 28, fontSize: 12.5 }} disabled={hasKey === null} value={preset?.id ?? ''} onChange={(e) => pick(e.target.value)}>
-              {!preset && <option value="" disabled>{L('请选择', 'Choose…')}</option>}
-              {AI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          </div>
-          {preset && (
-            <div className="gr"><label className="lbl" htmlFor="ai-base">{L('接口地址', 'API address')}</label>
-              <input id="ai-base" autoCapitalize="off" autoCorrect="off" spellCheck={false} className="field inset mono" style={{ ...COL }} placeholder={preset.id === 'newapi' ? L('https://你的站点域名', 'https://your-site.example') : 'https://…/v1'} value={base} onChange={(e) => setBase(e.target.value)} onBlur={saveBase} />
-            </div>
-          )}
-          {preset && (
-            <div className="gr" style={{ minHeight: 52 }}>
-              <div><label className="lbl" htmlFor="ai-key">{L('API 密钥', 'API key')}</label><div className="sub row" style={{ gap: 4 }}><Icon name="lock" size={12} />{hasKey ? L('已用系统加密保存在本机', 'Stored encrypted on this computer') : L('还没填', 'Not set')}</div></div>
-              <div className="row" style={{ gap: 6, ...COL }}>
-                {/* 显示 / 隐藏按钮放在输入框里，整组和上下的输入框一样宽 */}
-                <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-                  <input id="ai-key" autoCapitalize="off" autoCorrect="off" spellCheck={false} type={show ? 'text' : 'password'} className="field inset mono" style={{ width: '100%', maxWidth: 'none', paddingRight: 30 }} placeholder={hasKey ? L('已保存，输入新的可替换', 'Saved; type a new one to replace') : 'sk-…'} value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && key.trim() && saveKey()} />
-                  <button className="tb" style={{ position: 'absolute', right: 2, top: 2, width: 24, height: 24 }} aria-label={show ? L('隐藏', 'Hide') : L('显示', 'Show')} onClick={() => setShow(!show)}><Icon name="eye" size={15} /></button>
-                </div>
-                <button className="btn sm sq" disabled={!key.trim()} onClick={saveKey}>{L('保存', 'Save')}</button>
-                {hasKey && <button className="btn sm sq" onClick={async () => { if (!await ask(L('清除密钥？清除后不再调用 AI，只按本地规则分类。', 'Remove the key? AI will stop and mail will be sorted by local rules only.'))) return; await api.setAiKey(''); setHasKey(false); setChoices([]); setTest(''); recheck(false, base, models.aiModel) }}>{L('清除', 'Remove')}</button>}
-              </div>
-            </div>
-          )}
-          {preset && (
-            <div className="gr">
-              <span className="dot" style={{ background: test.startsWith(TEST_OK) ? 'var(--green)' : test.startsWith(TEST_FAIL) ? 'var(--accent)' : 'var(--ter)' }} />
-              <span style={{ fontSize: 12.5, color: test.startsWith(TEST_FAIL) ? 'var(--accent-text)' : 'var(--sec)' }} className="grow truncate" title={test}>{test || (s.aiConfigured ? L('已配置', 'Configured') : L('未配置', 'Not configured'))}</span>
-              <button className="btn sm sq" disabled={!hasKey} onClick={runTest}>{L('测试连接', 'Test connection')}</button>
-            </div>
-          )}
-        </div>
-      </section>
-      <section>
-        <h2 className="gh">{L('模型分工', 'Model roles')}</h2>
-        <datalist id="ai-model-list">{choices.map((m) => <option key={m} value={m} />)}</datalist>
-        <div className="group sq">
-          {([['aiModel', L('日常分析', 'Everyday'), L('每封新邮件的摘要、分类、待办', 'Summary, category and to-dos for each new email')], ['aiModelFine', L('精细处理', 'Careful'), L('起草回复、点「重新生成」时；空着就用日常分析的', 'Drafting replies and Regenerate; uses the everyday model if empty')], ['aiModelBackup', L('备用', 'Backup'), L('上面的模型连不上时自动切换，可以空着', 'Used automatically when the models above are unreachable; optional')]] as const).map(([k, label, sub]) => (
-            <div className="gr" key={k} style={{ minHeight: 52 }}><div><div className="lbl">{label}</div><div className="sub">{sub}</div></div>
-              <input className="field inset mono" list="ai-model-list" autoCapitalize="off" autoCorrect="off" spellCheck={false} style={{ ...COL }} placeholder={choices.length ? L('点击选择或输入', 'Pick or type') : L('模型名', 'Model name')} value={models[k]} onChange={(e) => setModels({ ...models, [k]: e.target.value })} onBlur={() => { if (models[k] !== st[k]) { s.saveSettings({ [k]: models[k].trim() }); if (k === 'aiModel') recheck(!!hasKey, base, models.aiModel) } }} />
-            </div>
-          ))}
-        </div>
-      </section>
+      <Head title={L('AI 与模型', 'AI & models')} lead={L('用你自己的密钥，接你选的模型服务。密钥只加密保存在这台电脑上；不配就不用 AI，只按本地规则分类。', 'Use your own key with the model service you choose. Keys are stored encrypted on this computer only. Without one, AI is off and mail is sorted by local rules.')} />
+      <AiServices />
       <section>
         <h2 className="gh">{L('自动分析', 'Automatic analysis')}</h2>
         <div className="group sq">
@@ -636,7 +517,7 @@ function About() {
             }}>{updating ? L('正在更新…', 'Updating…') : checking ? L('检查中…', 'Checking…') : L('检查更新', 'Check for updates')}</button>
           </div>
         </div>
-        <div className="gr"><div><div className="lbl">{L('数据存在哪', 'Where your data lives')}</div><div className="sub mono">{L(`${DATA_DIR}（邮件缓存和设置），密码在${VAULT}`, `${DATA_DIR} (mail cache and settings); passwords in ${VAULT}`)}</div></div></div>
+        <div className="gr"><div><div className="lbl">{L('数据存在哪', 'Where your data lives')}</div><div className="sub mono">{L(`${s.dataDir || DATA_DIR}（邮件缓存和设置），密码在${VAULT}`, `${s.dataDir || DATA_DIR} (mail cache and settings); passwords in ${VAULT}`)}</div></div></div>
         <div className="gr"><div><div className="lbl">{L('后台资源', 'Background resources')}</div><div className="sub">{L('每个账号只保持一条连接，空闲时等服务器推送，不轮询；AI 一次只处理一封', 'One connection per account that waits for the server to push new mail, no polling; AI handles one email at a time')}</div></div></div>
         <div className="gr" style={{ minHeight: 52 }}>
           <div><div className="lbl">{L('遇到问题', 'Having trouble?')}</div><div className="sub">{L('导出连接、同步、发信的记录发给开发者。邮箱地址会打码，不含密码和邮件内容', 'Export connection, sync and sending logs to send to the developer. Addresses are masked; no passwords or mail content')}</div></div>

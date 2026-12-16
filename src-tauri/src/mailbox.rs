@@ -22,6 +22,67 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 type Tls = tokio_native_tls::TlsStream<TcpStream>;
 type Session = async_imap::Session<Tls>;
+type ImapErr = async_imap::error::Error;
+
+fn timed_out() -> ImapErr {
+    ImapErr::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, crate::i18n::t("服务器迟迟没有回应", "the server stopped responding")))
+}
+
+/// 给一条 IMAP 命令限时。连接半死不活时（本机代理还连着、代理后面已经断了）服务器的回应永远等不来，
+/// 不限时这个账号就一直停在「同步中」，走不到重连那一步。超时算连接坏了（和读写出错一样），由外层断开重连
+async fn tmo<T>(secs: u64, f: impl std::future::Future<Output = std::result::Result<T, ImapErr>>) -> std::result::Result<T, ImapErr> {
+    tokio::time::timeout(Duration::from_secs(secs), f).await.unwrap_or_else(|_| Err(timed_out()))
+}
+
+/// 同上，用于回应是一串数据的命令（取邮件、列文件夹、改标记）：发命令和收完整串回应合起来限时
+async fn tmo_all<S, T>(secs: u64, f: impl std::future::Future<Output = std::result::Result<S, ImapErr>>) -> std::result::Result<Vec<T>, ImapErr>
+where
+    S: futures::Stream<Item = std::result::Result<T, ImapErr>>,
+{
+    tokio::time::timeout(Duration::from_secs(secs), async { f.await?.try_collect::<Vec<T>>().await }).await.unwrap_or_else(|_| Err(timed_out()))
+}
+
+/// 这个错误是不是说明连接本身不能再用了（读写出错、超时、回应解析不了）。服务器明确说「不行」（NO / BAD）的不算：连接是好的
+fn conn_broken(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<ImapErr>() {
+        Some(ImapErr::No(_) | ImapErr::Bad(_)) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// 自动预取时下载到一半连接坏了的邮件（编号 → 到什么时候之前不再自动取）。
+/// 网很慢时一封几兆的信 5 分钟下不完：每次重连完整同步又先取它、又超时，后面的文件夹和排队的操作永远轮不到。
+/// 所以失败一次就歇半小时，用户自己点开不受影响
+static PREFETCH_COOL: std::sync::LazyLock<std::sync::Mutex<HashMap<i64, i64>>> = std::sync::LazyLock::new(Default::default);
+/// 账号 → 到什么时候之前整个不自动预取。光让失败的那一封歇着不够：最新 40 封里有好几封都下不完时，它们轮流超时，
+/// 账号照样一直在重连。所以预取时连接坏过一次，这个账号半小时内不再自动预取，先把别的文件夹和排队的操作做了
+static PREFETCH_PAUSE: std::sync::LazyLock<std::sync::Mutex<HashMap<i64, i64>>> = std::sync::LazyLock::new(Default::default);
+
+/// 这封信会不会被自动取正文（已经有了，或者在它那个文件夹最新的 PREFETCH 封里）。
+/// 新邮件提醒要不要「等 AI 分析完再弹」看这个：不会被取正文的信 AI 也分析不了，等下去提醒永远不来
+pub fn in_prefetch(ctx: &Ctx, id: i64) -> bool {
+    let st = ctx.store.lock().unwrap();
+    st.conn
+        .query_row(
+            "SELECT m.has_body OR m.id IN (SELECT id FROM messages WHERE folder_id=m.folder_id AND uid>0 ORDER BY date DESC LIMIT ?2) FROM messages m WHERE m.id=?1",
+            params![id, PREFETCH as i64],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
+/// 服务器拒绝登录时说的话像不像「一时不行」（繁忙、限流、维护），而不是密码 / 授权不对。
+/// 一时不行的按连不上处理（过一会儿自己重试）；当成密码错的话，连着三次就停 24 小时等用户来修
+fn login_temporary(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    // 服务器明说是密码 / 授权问题的，不管还带了什么别的词
+    if ["authenticationfailed", "authorizationfailed", "invalid credentials", "[expired]", "application-specific password", "授权码", "密码错误"].iter().any(|k| m.contains(k)) {
+        return false;
+    }
+    ["[unavailable]", "[inuse]", "[limit]", "[serverbug]", "temporar", "try again", "too many", "rate limit", "unavailable", "server busy", "system busy", "maintenance", "繁忙", "频繁", "稍后"]
+        .iter()
+        .any(|k| m.contains(k))
+}
 
 /// 首次同步只拉最近这么多天、每个文件夹最多这么多封，旧邮件不主动下载
 const INITIAL_DAYS: i64 = 60;
@@ -39,12 +100,17 @@ pub enum Op {
     /// ids 和 uids 一一对应；本地已先挪到目标文件夹（uid 记成 -id 占位），失败会挪回去
     Move { from: String, uids: Vec<u32>, to: String, ids: Vec<i64> },
     Delete { path: String, uids: Vec<u32> },
-    /// 清空整个文件夹（只用于「已删除」「垃圾邮件」），包括本地没同步下来的旧邮件
-    Empty { path: String },
+    /// 清空整个文件夹（只用于「已删除」「垃圾邮件」），包括本地没同步下来的旧邮件。
+    /// upto = 点清空那一刻本机这个文件夹里最大的编号：只清到它为止，之后才进来的信用户没见过，不能跟着删
+    /// （0 = 本机一封都没有，只能整个清，这种不重试，而且只在点了之后马上轮到时才做：排了一阵才轮到——比如离线时点的——
+    /// 这期间进来的信用户没见过，整个清会把它们一起永久删掉，所以作废，让用户联网后再点）。
+    /// uv = 那一刻文件夹的 UIDVALIDITY，服务器重建过就不清了。at = 点清空的时间
+    Empty { path: String, upto: u32, uv: i64, at: i64 },
     FolderCreate { parent: Option<String>, name: String, reply: oneshot::Sender<Result<(), String>> },
     FolderRename { path: String, name: String, reply: oneshot::Sender<Result<(), String>> },
     FolderDelete { path: String, reply: oneshot::Sender<Result<(), String>> },
-    Append { role: &'static str, raw: Vec<u8> },
+    /// retry = 这是失败后的重试：上一次可能其实存上了、只是回应没等到，先按 Message-ID 查一下有没有，有就不再存
+    Append { role: &'static str, raw: Vec<u8>, retry: bool },
     /// 把本机 .eml 导入到指定路径的文件夹（不自动重试，避免重复写入）
     AppendPath { path: String, raw: Vec<u8>, seen: bool, reply: oneshot::Sender<Result<(), String>> },
     /// 在服务器上按关键词搜索（拉回最多 40 封本机缺的邮件头，不发提醒、不跑规则、不进 AI）
@@ -65,9 +131,11 @@ impl Op {
             Op::Flags { path, uids, flag, add } => Op::Flags { path: path.clone(), uids: uids.clone(), flag, add: *add },
             Op::Move { from, uids, to, ids } => Op::Move { from: from.clone(), uids: uids.clone(), to: to.clone(), ids: ids.clone() },
             Op::Delete { path, uids } => Op::Delete { path: path.clone(), uids: uids.clone() },
-            Op::Empty { path } => Op::Empty { path: path.clone() },
+            // 没有范围的整个清：重试时会把第一次之后才进来的信也清掉，不重试（用户可以再点一次）
+            Op::Empty { upto: 0, .. } => return None,
+            Op::Empty { path, upto, uv, at } => Op::Empty { path: path.clone(), upto: *upto, uv: *uv, at: *at },
             Op::FolderCreate { .. } | Op::FolderRename { .. } | Op::FolderDelete { .. } => return None,
-            Op::Append { role, raw } => Op::Append { role, raw: raw.clone() },
+            Op::Append { role, raw, .. } => Op::Append { role, raw: raw.clone(), retry: true },
             Op::AppendPath { .. } | Op::Search { .. } => return None,
             Op::SyncFolder { folder_id } => Op::SyncFolder { folder_id: *folder_id },
             Op::SyncFolderQuiet { folder_id } => Op::SyncFolderQuiet { folder_id: *folder_id },
@@ -105,12 +173,7 @@ impl Worker {
 /// 移动最终失败：把本地占位挪回原文件夹，下次同步按服务器实际情况对账
 fn rollback_move(ctx: &Ctx, account_id: i64, ids: &[i64]) {
     let st = ctx.store.lock().unwrap();
-    for id in ids {
-        let _ = st.conn.execute(
-            "UPDATE messages SET folder_id=orig_folder, uid=orig_uid, orig_folder=NULL, orig_uid=NULL WHERE id=? AND uid<0 AND orig_folder IS NOT NULL",
-            [id],
-        );
-    }
+    st.undo_moves(Some(ids));
     let _ = st.refresh_counts(account_id);
     drop(st);
     let _ = ctx.app.emit("mail-changed", serde_json::json!({ "accountId": account_id }));
@@ -255,17 +318,24 @@ pub async fn connect(host: &str, port: u16, user: &str, auth: &Auth) -> Result<S
         Err(_) => return Err(net(crate::i18n::t("登录超时", "Sign-in timed out").into())),
         Ok(Err((e, _))) => {
             let m = e.to_string();
-            let auth = matches!(e, async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_));
+            let auth = matches!(e, async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_)) && !login_temporary(&m);
             return Err(ConnErr { auth, msg: if auth { tr!("服务器拒绝了登录：{m}", "The server refused the sign-in: {m}") } else { m } });
         }
         Ok(Ok(s)) => s,
     };
     // 网易邮箱要求先发 ID 才允许选择文件夹；其他服务器忽略即可
-    let _ = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(10),
         s.id([("name", Some("KojooMail")), ("version", Some(env!("CARGO_PKG_VERSION"))), ("vendor", Some("kojoo"))]),
     )
-    .await;
+    .await
+    {
+        // 办成了，或者服务器明说不认这条命令：都照常往下
+        Ok(Ok(_)) | Ok(Err(ImapErr::No(_) | ImapErr::Bad(_))) => {}
+        // 没等到回应 / 回应读坏了：它迟到的回应会被当成下一条命令的回应，后面全部错位。这条连接不要了，重连
+        Ok(Err(e)) => return Err(net(e.to_string())),
+        Err(_) => return Err(net(crate::i18n::t("服务器没有响应", "The server didn't respond").into())),
+    }
     Ok(s)
 }
 
@@ -328,6 +398,8 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
     let mut serve_fails = 0u32;
     let mut rx = Some(rx);
     let mut backlog: Backlog = VecDeque::new();
+    let mut copied: HashSet<String> = HashSet::new();
+    let mut copy_unsure: HashSet<String> = HashSet::new();
     loop {
         let cfg = match load_cfg(&ctx, id) {
             Ok(c) => c,
@@ -470,11 +542,16 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
                     last_full: 0,
                     rx: rx.take().unwrap(),
                     backlog: std::mem::take(&mut backlog),
+                    copied: std::mem::take(&mut copied),
+                    copy_unsure: std::mem::take(&mut copy_unsure),
+                    backfill_skip: HashSet::new(),
+                    prefetch_due: false,
                     skip_rules: false,
                     inbox_next: None,
                     backfill: false,
                     backfill_q: None,
                     last_peek: 0,
+                    broken: false,
                 };
                 let r = w.serve(&wake, &stop).await;
                 if let Some(s) = w.s.take() {
@@ -482,6 +559,8 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
                 }
                 rx = Some(w.rx);
                 backlog = w.backlog;
+                copied = w.copied;
+                copy_unsure = w.copy_unsure;
                 match r {
                     Ok(()) => return, // 收到停止信号
                     Err(e) => {
@@ -543,6 +622,18 @@ struct SessionWorker {
     backfill_q: Option<Backfill>,
     /// 补旧邮件期间上次看收件箱有没有新信的时间
     last_peek: i64,
+    /// 不支持 MOVE 的服务器上移动 = 复制 + 删原件。已经复制成功、原件还没删掉的批次记在这里（跨重连留着）：
+    /// 重试时只补删原件，不再复制一遍（不然目标文件夹里一封变两三封）。键 = 原文件夹 \n 目标文件夹 \n UID 集合
+    copied: HashSet<String>,
+    /// 复制命令发出去了、回应没等到的批次：不知道复制没有。重试前先去目标文件夹按 Message-ID 查
+    copy_unsure: HashSet<String>,
+    /// 这次连接里服务器不让打开的文件夹：补旧邮件时跳过它们，别反复撞
+    backfill_skip: HashSet<i64>,
+    /// 收件箱刚同步过、正文还没预取（服务器搜索带出来的同步）：排队的操作做完后补上，不让搜索等它
+    prefetch_due: bool,
+    /// 操作本身办成了、但随后发现连接坏了（比如邮件已经存进「已发送」，接着的同步超时）：
+    /// 操作不能重做，连接也不能接着用，记在这里，由 run_ops 断开重连
+    broken: bool,
 }
 
 /// 正在往回补的那个文件夹。uids 是服务器上有、本机还没有的，从新到旧排，只存在内存里，断线重连后重新找
@@ -579,13 +670,111 @@ impl SessionWorker {
                     if tries + 1 < MAX_TRIES {
                         self.backlog.push_front((a, tries + 1));
                     } else {
+                        self.forget_copies(&a);
                         give_up(&self.ctx, self.cfg.id, a);
                     }
                 }
                 return Err(e);
             }
+            if self.broken {
+                return Err(anyhow!("{}", crate::i18n::t("连接出错，重新连接", "Connection error; reconnecting")));
+            }
         }
         Ok(())
+    }
+
+    /// 一次移动不再做了（放弃 / 作废）：它记着的「已复制」进度一起清掉。
+    /// 不清的话，以后同样这几封再移一次会被当成「已经复制过」，直接删原件
+    fn forget_copies(&mut self, op: &Op) {
+        if let Op::Move { from, to, .. } = op {
+            let prefix = format!("{from}\n{to}\n");
+            self.copied.retain(|k| !k.starts_with(&prefix));
+            self.copy_unsure.retain(|k| !k.starts_with(&prefix));
+        }
+    }
+
+    /// 服务器重建了 path 这个文件夹（UIDVALIDITY 变了）：排着队、按旧编号指着它的操作全部作废。
+    /// 照做的话动的是另一封信：旧的 101 号是 A，重建后的 101 号可能是 B
+    fn drop_stale_ops(&mut self, path: &str) {
+        while let Ok(op) = self.rx.try_recv() {
+            self.backlog.push_back((op, 0));
+        }
+        let gone = crate::i18n::t("这个文件夹刚被服务器重建，请稍后再试", "The server just rebuilt this folder. Try again in a moment.");
+        let mut keep = VecDeque::new();
+        let mut dropped = 0;
+        for (op, tries) in std::mem::take(&mut self.backlog) {
+            let stale = match &op {
+                Op::Body { path: p, .. } | Op::Flags { path: p, .. } | Op::Delete { path: p, .. } | Op::Empty { path: p, .. } => p == path,
+                Op::Move { from, .. } => from == path,
+                _ => false,
+            };
+            if !stale {
+                keep.push_back((op, tries));
+                continue;
+            }
+            dropped += 1;
+            self.forget_copies(&op);
+            if let Op::Body { reply, .. } = op {
+                let _ = reply.send(Err(gone.to_string()));
+            }
+        }
+        self.backlog = keep;
+        let prefix = format!("{path}\n");
+        self.copied.retain(|k| !k.starts_with(&prefix));
+        self.copy_unsure.retain(|k| !k.starts_with(&prefix));
+        if dropped > 0 {
+            crate::applog::warn(&format!("账号 {} 的一个文件夹被服务器重建，按旧编号排着的 {dropped} 个操作作废", self.cfg.id));
+        }
+    }
+
+    /// 刚选中的文件夹是不是已经被服务器重建过（和本机记的 UIDVALIDITY 不一样）。是的话按旧编号的操作不能做
+    fn rebuilt_since(&self, path: &str, mb: &async_imap::types::Mailbox) -> bool {
+        let Some(now) = mb.uid_validity else { return false };
+        let st = self.ctx.store.lock().unwrap();
+        let known: i64 = st.conn.query_row("SELECT uidvalidity FROM folders WHERE account_id=? AND path=?", params![self.cfg.id, path], |r| r.get(0)).unwrap_or(0);
+        known != 0 && known != now as i64
+    }
+
+    /// 当前选中的文件夹里有没有 Message-ID 正好是这个的信。
+    /// 服务器的搜索是「包含」就算：找 123@x 会把 1123@x 也搜出来。所以搜到的只是候选，要把候选的邮件头取回来一字不差地比；
+    /// 拿搜索结果直接当「有」，会把别的信认成副本，接着把原件删掉
+    async fn has_msgid(&mut self, want: &str) -> Result<bool> {
+        let m = norm_msgid(want);
+        if m.is_empty() || !m.is_ascii() || m.contains('"') || m.contains('\\') || m.chars().any(|c| c.is_control()) {
+            return Ok(false);
+        }
+        let mut found: Vec<u32> = match tmo(90, self.sess().uid_search(format!("HEADER Message-ID \"{m}\""))).await {
+            Ok(s) => s.into_iter().collect(),
+            Err(ImapErr::No(_) | ImapErr::Bad(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if found.is_empty() {
+            return Ok(false);
+        }
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        found.truncate(20);
+        let set = found.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+        let heads: Vec<async_imap::types::Fetch> = tmo_all(90, self.sess().uid_fetch(&set, "(UID BODY.PEEK[HEADER])")).await?;
+        Ok(heads.iter().any(|f| norm_msgid(&mime::parse_head(f.header().unwrap_or(b"")).msgid) == m))
+    }
+
+    /// 这几封是不是已经都在 to 文件夹里了。Some(true) 都在；Some(false) 至少有一封确实不在（复制是整批成或整批不成，所以就是没复制）；
+    /// None 核对不了（有的信没有 Message-ID，或者太多）
+    async fn already_copied(&mut self, to: &str, ids: &[i64]) -> Result<Option<bool>> {
+        let msgids: Vec<String> = {
+            let st = self.ctx.store.lock().unwrap();
+            ids.iter().map(|id| st.conn.query_row("SELECT msgid FROM messages WHERE id=?", [id], |r| r.get::<_, String>(0)).unwrap_or_default()).collect()
+        };
+        if msgids.is_empty() || msgids.len() > 300 || msgids.iter().any(|m| norm_msgid(m).is_empty() || !m.is_ascii()) {
+            return Ok(None);
+        }
+        self.select(to).await?;
+        for m in &msgids {
+            if !self.has_msgid(m).await? {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
     }
 
     /// 长时间同步中途插空：用户点开的邮件取正文、标记已读/星标马上做，其余等同步完
@@ -598,8 +787,15 @@ impl SessionWorker {
             if matches!(op, Op::Body { .. } | Op::Flags { .. }) {
                 let again = op.again();
                 if let Err(e) = self.do_light(op).await {
+                    // 和 run_ops 一样最多试 MAX_TRIES 次。以前这里不限次数：一个总是失败的标记操作会让账号
+                    // 「连上 → 同步前先做它 → 失败断线 → 再连上」没完没了，一封新信都收不到
                     if let Some(a) = again {
-                        rest.push_back((a, tries + 1));
+                        if tries + 1 < MAX_TRIES {
+                            rest.push_back((a, tries + 1));
+                        } else {
+                            self.forget_copies(&a);
+                            give_up(&self.ctx, self.cfg.id, a);
+                        }
                     }
                     rest.extend(self.backlog.drain(..));
                     self.backlog = rest;
@@ -614,7 +810,7 @@ impl SessionWorker {
     }
 
     async fn serve(&mut self, wake: &Arc<Notify>, stop: &Arc<Notify>) -> Result<()> {
-        let caps = self.sess().capabilities().await?;
+        let caps = tmo(30, self.sess().capabilities()).await?;
         for c in ["IDLE", "MOVE", "UIDPLUS", "SPECIAL-USE"] {
             if caps.has_str(c) {
                 self.caps.insert(c.to_string());
@@ -625,7 +821,14 @@ impl SessionWorker {
         loop {
             // 先把排队的操作做完
             self.run_ops().await?;
+            if std::mem::take(&mut self.prefetch_due) {
+                self.after_inbox_sync().await?;
+                continue;
+            }
             if now() - self.last_full > FULL_SYNC_SECS {
+                // 到点对账时文件夹清单也重新对一遍（以前只在连上时对）。Gmail 改了界面语言，系统文件夹的名字会跟着变
+                // （[Gmail]/Trash → [Gmail]/已删除邮件），不重新对的话本机一直按旧名字找
+                self.sync_folder_list().await?;
                 self.full_sync().await?;
                 continue;
             }
@@ -637,7 +840,7 @@ impl SessionWorker {
                     if let Some(inbox) = self.folder_by_role("inbox") {
                         if self.uid_next(&inbox.path).await? != self.inbox_next {
                             self.sync_folder(&inbox, true).await?;
-                            self.after_inbox_sync().await;
+                            self.after_inbox_sync().await?;
                         }
                     }
                 }
@@ -651,7 +854,7 @@ impl SessionWorker {
                 Wake::NewMail => {
                     if let Some(inbox) = self.folder_by_role("inbox") {
                         self.sync_folder(&inbox, true).await?;
-                        self.after_inbox_sync().await;
+                        self.after_inbox_sync().await?;
                     }
                 }
                 Wake::Timeout | Wake::Op => {}
@@ -687,8 +890,10 @@ impl SessionWorker {
         }
         let session = self.s.take().expect("session");
         let mut handle = session.idle();
-        if let Err(e) = handle.init().await {
-            return Err(anyhow!(tr!("IDLE 失败：{e}", "IDLE failed: {e}")));
+        match tokio::time::timeout(Duration::from_secs(30), handle.init()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(anyhow!(tr!("IDLE 失败：{e}", "IDLE failed: {e}"))),
+            Err(_) => return Err(anyhow!("{}", crate::i18n::t("进入 IDLE 超时", "Entering IDLE timed out"))),
         }
         let outcome = {
             let (fut, _stop_src) = handle.wait_with_timeout(Duration::from_secs(IDLE_SECS));
@@ -717,7 +922,7 @@ impl SessionWorker {
     }
 
     async fn select(&mut self, path: &str) -> Result<async_imap::types::Mailbox> {
-        let mb = self.sess().select(path).await?;
+        let mb = tmo(30, self.sess().select(path)).await?;
         self.selected = path.to_string();
         Ok(mb)
     }
@@ -745,7 +950,7 @@ impl SessionWorker {
     }
 
     async fn sync_folder_list(&mut self) -> Result<()> {
-        let names: Vec<async_imap::types::Name> = self.sess().list(Some(""), Some("*")).await?.try_collect().await?;
+        let names: Vec<async_imap::types::Name> = tmo_all(60, self.sess().list(Some(""), Some("*"))).await?;
         let gmail = self.cfg.host.contains("gmail") || self.cfg.provider == "gmail";
         let mut seen_roles = HashSet::new();
         let mut rows = vec![];
@@ -832,9 +1037,17 @@ impl SessionWorker {
         for (i, f) in folders.iter().enumerate() {
             set_status(&self.ctx, self.cfg.id, |s| { s.progress_done = i as u32; s.progress_total = total; });
             self.quick_ops().await?;
-            self.sync_folder(f, f.role == "inbox").await?;
+            match self.sync_folder(f, f.role == "inbox").await {
+                Ok(()) => {}
+                // 服务器明确不让打开 / 不让查这个文件夹：连接是好的，跳过它接着同步别的。
+                // 当成断线的话每次重连都卡在同一个文件夹上，后面的文件夹和排队的操作永远轮不到。收件箱不行还是算出错
+                Err(e) if f.role != "inbox" && matches!(e.downcast_ref::<ImapErr>(), Some(ImapErr::No(_) | ImapErr::Bad(_))) => {
+                    crate::applog::warn(&format!("账号 {} 的文件夹（{}）服务器不让同步，这一轮跳过：{e}", self.cfg.id, f.role));
+                }
+                Err(e) => return Err(e),
+            }
             if f.role == "inbox" {
-                self.after_inbox_sync().await;
+                self.after_inbox_sync().await?;
             }
         }
         set_status(&self.ctx, self.cfg.id, |s| { s.progress_done = total; s.progress_total = total; });
@@ -864,6 +1077,14 @@ impl SessionWorker {
                 };
                 crate::applog::warn(&format!("文件夹（{}）被服务器重建：UIDVALIDITY {} → {}，本地 {} 封作废重拉", f.role, f.uidvalidity, uv, ids.len()));
                 st.delete_messages(&ids)?;
+                // 从这个文件夹移走、服务器上还没办完的占位：它们记的原编号是重建前的，现在那个编号可能是另一封信。
+                // 占位删掉（这些信现在在服务器的哪儿，重拉时按那儿来），对应的移动在下面一起作废
+                let leaving: Vec<i64> = {
+                    let mut q = st.conn.prepare("SELECT id FROM messages WHERE uid<0 AND orig_folder=?")?;
+                    let v = q.query_map([f.id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+                    v
+                };
+                st.delete_messages(&leaving)?;
                 // 整批重拉只拉最近 60 天：已补到的历史范围也作废，之后按账号设置重新往回补
                 st.conn.execute("UPDATE folders SET hist=60 WHERE id=?", [f.id])?;
             }
@@ -871,6 +1092,9 @@ impl SessionWorker {
             // uid<0 是刚挪进来、还没对上服务器 UID 的占位，不算
             st.conn.query_row("SELECT COUNT(*), IFNULL(MAX(uid),0), IFNULL(MIN(uid),0) FROM messages WHERE folder_id=? AND uid>0", [f.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         };
+        if rebuilt {
+            self.drop_stale_ops(&f.path);
+        }
         // 正在补这个文件夹的旧邮件：清单里的 UID 是重建前的，作废
         if rebuilt && self.backfill_q.as_ref().is_some_and(|q| q.folder.id == f.id) {
             self.backfill_q = None;
@@ -882,12 +1106,12 @@ impl SessionWorker {
         } else if local_count == 0 {
             let since = chrono::Utc::now() - chrono::Duration::days(INITIAL_DAYS);
             let q = format!("SINCE {}", since.format("%d-%b-%Y"));
-            let mut v: Vec<u32> = self.sess().uid_search(&q).await?.into_iter().collect();
+            let mut v: Vec<u32> = tmo(90, self.sess().uid_search(&q)).await?.into_iter().collect();
             v.sort_unstable_by(|a, b| b.cmp(a));
             v.truncate(INITIAL_MAX);
             v
         } else {
-            let found: HashSet<u32> = self.sess().uid_search(format!("UID {}:*", local_max + 1)).await?;
+            let found: HashSet<u32> = tmo(90, self.sess().uid_search(format!("UID {}:*", local_max + 1))).await?;
             let mut v: Vec<u32> = found.into_iter().filter(|u| *u as i64 > local_max).collect();
             v.sort_unstable_by(|a, b| b.cmp(a));
             v
@@ -904,7 +1128,32 @@ impl SessionWorker {
         } else {
             0
         };
-        let inserted = self.fetch_heads(f, &new_uids).await?;
+        // 邮件头是一批批入库的。入库之后、下面的对账做完之前断线的话，重连后这些信「已经在本机了」，不会再被当成新信：
+        // 所以规则和提醒紧跟着入库做，哪怕这一轮后面出错（连取到一半出错也一样，已经入库的照做）
+        let mut inserted = vec![];
+        let fetched = self.fetch_heads_into(f, &new_uids, &mut inserted).await;
+        // 邮件规则只对收件箱里这次新到的信跑一次；首次同步、服务器重建文件夹后整批重拉的、本机移动带进来的都不算
+        let mut quiet = HashSet::new();
+        if f.role == "inbox" && !initial && !rebuilt && !self.skip_rules && !inserted.is_empty() {
+            let ids: Vec<i64> = inserted.iter().map(|x| x.0).collect();
+            let (ops, q) = crate::rules::run(&self.ctx, self.cfg.id, f.id, &f.path, &ids);
+            for op in ops {
+                self.backlog.push_back((op, 0));
+            }
+            quiet = q;
+        }
+        if !inserted.is_empty() {
+            let _ = self.ctx.store.lock().unwrap().refresh_counts(self.cfg.id);
+            let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": f.id }));
+        }
+        // 新邮件提醒（首次同步不提醒；未读、两天内的才算）
+        if notify_new && !initial {
+            let fresh: Vec<i64> = inserted.iter().filter(|(id, seen, _, date)| !seen && now() - date < 2 * 86400 && !quiet.contains(id)).map(|x| x.0).collect();
+            if !fresh.is_empty() {
+                let _ = self.ctx.newmail_tx.send(fresh);
+            }
+        }
+        fetched?;
         if many {
             let st = self.ctx.store.lock().unwrap();
             st.conn.execute("UPDATE folders SET hist=? WHERE id=? AND hist=1", params![hist0, f.id])?;
@@ -932,7 +1181,7 @@ impl SessionWorker {
             };
             let mut server: HashMap<u32, (bool, bool, bool)> = HashMap::new();
             for set in sets {
-                let fetches: Vec<async_imap::types::Fetch> = self.sess().uid_fetch(&set, "(UID FLAGS)").await?.try_collect().await?;
+                let fetches: Vec<async_imap::types::Fetch> = tmo_all(180, self.sess().uid_fetch(&set, "(UID FLAGS)")).await?;
                 for ft in &fetches {
                     let Some(uid) = ft.uid else { continue };
                     let mut t = (false, false, false);
@@ -979,7 +1228,7 @@ impl SessionWorker {
                 let uids: Vec<u32> = missing.iter().map(|x| x.1).collect();
                 let mut still: HashSet<u32> = HashSet::new();
                 for set in uid_sets(&uids) {
-                    still.extend(self.sess().uid_search(format!("UID {}", set)).await?);
+                    still.extend(tmo(90, self.sess().uid_search(format!("UID {}", set))).await?);
                 }
                 match confirmed_gone(&missing, &still) {
                     Some(gone) => {
@@ -997,30 +1246,12 @@ impl SessionWorker {
                 }
             }
         }
-        // 邮件规则只对收件箱里这次新到的信跑一次；首次同步、服务器重建文件夹后整批重拉的、本机移动带进来的都不算
-        let mut quiet = HashSet::new();
-        if f.role == "inbox" && !initial && !rebuilt && !self.skip_rules && !inserted.is_empty() {
-            let ids: Vec<i64> = inserted.iter().map(|x| x.0).collect();
-            let (ops, q) = crate::rules::run(&self.ctx, self.cfg.id, f.id, &f.path, &ids);
-            for op in ops {
-                self.backlog.push_back((op, 0));
-            }
-            quiet = q;
-        }
         {
             let st = self.ctx.store.lock().unwrap();
             st.conn.execute("UPDATE folders SET last_sync=? WHERE id=?", params![now(), f.id])?;
             st.refresh_counts(self.cfg.id)?;
         }
         let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": f.id }));
-
-        // 3. 新邮件提醒（首次同步不提醒；未读、两天内的才算）
-        if notify_new && !initial {
-            let fresh: Vec<i64> = inserted.iter().filter(|(id, seen, _, date)| !seen && now() - date < 2 * 86400 && !quiet.contains(id)).map(|x| x.0).collect();
-            if !fresh.is_empty() {
-                let _ = self.ctx.newmail_tx.send(fresh);
-            }
-        }
         Ok(())
     }
 
@@ -1028,18 +1259,29 @@ impl SessionWorker {
     /// 本机刚挪进来的占位按 Message-ID 对上，不算新插入
     async fn fetch_heads(&mut self, f: &FolderRow, uids: &[u32]) -> Result<Vec<(i64, bool, bool, i64)>> {
         let mut inserted = vec![];
+        self.fetch_heads_into(f, uids, &mut inserted).await?;
+        Ok(inserted)
+    }
+
+    /// 同上，新插入的边取边记进 inserted：取到一半出错时，前面已经入库的调用方也拿得到
+    async fn fetch_heads_into(&mut self, f: &FolderRow, uids: &[u32], inserted: &mut Vec<(i64, bool, bool, i64)>) -> Result<()> {
         for chunk in uids.chunks(150) {
             let set = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-            let fetches: Vec<async_imap::types::Fetch> = self
-                .sess()
-                .uid_fetch(&set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")
-                .await?
-                .try_collect()
-                .await?;
+            let fetches: Vec<async_imap::types::Fetch> = tmo_all(180, self.sess().uid_fetch(&set, "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])")).await?;
             let st = self.ctx.store.lock().unwrap();
+            // 本机已经从这个文件夹移走、服务器上还没办完的信：它在服务器上还在原处，但本机那一行在目标文件夹里当占位。
+            // 这时不能再往原处插一行：同一封信会出现两份、再被当成新信提醒 / 跑规则，移动最后没办成往回挪时还会撞上它
+            let leaving: HashSet<i64> = {
+                let mut q = st.conn.prepare("SELECT orig_uid FROM messages WHERE uid<0 AND orig_folder=?")?;
+                let v = q.query_map([f.id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+                v
+            };
             let tx = st.conn.unchecked_transaction()?;
             for ft in &fetches {
                 let Some(uid) = ft.uid else { continue };
+                if leaving.contains(&(uid as i64)) {
+                    continue;
+                }
                 let h = mime::parse_head(ft.header().unwrap_or(b""));
                 let (mut seen, mut flagged, mut answered) = (false, false, false);
                 for fl in ft.flags() {
@@ -1082,7 +1324,7 @@ impl SessionWorker {
             }
             tx.commit()?;
         }
-        Ok(inserted)
+        Ok(())
     }
 
     /// 往回补旧邮件（账号的「历史邮件」范围设得比 60 天长时）。返回 true = 这一轮做了事，主循环应 continue。
@@ -1111,31 +1353,47 @@ impl SessionWorker {
             let next: Option<FolderRow> = {
                 let st = self.ctx.store.lock().unwrap();
                 st.conn
-                    .query_row(
+                    .prepare(
                         "SELECT id, path, role, uidvalidity, last_sync FROM folders WHERE account_id=?1 AND last_sync>0 AND hist<>0 AND (?2=0 OR hist<?2)
-                         ORDER BY CASE role WHEN 'inbox' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END, id LIMIT 1",
-                        params![self.cfg.id, want],
-                        |r| Ok(FolderRow { id: r.get(0)?, path: r.get(1)?, role: r.get(2)?, uidvalidity: r.get(3)?, last_sync: r.get(4)? }),
+                         ORDER BY CASE role WHEN 'inbox' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END, id",
                     )
-                    .ok()
+                    .and_then(|mut q| {
+                        let v: Vec<FolderRow> = q
+                            .query_map(params![self.cfg.id, want], |r| Ok(FolderRow { id: r.get(0)?, path: r.get(1)?, role: r.get(2)?, uidvalidity: r.get(3)?, last_sync: r.get(4)? }))?
+                            .filter_map(|x| x.ok())
+                            .collect();
+                        Ok(v)
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|f| !self.backfill_skip.contains(&f.id))
             };
             let Some(f) = next else {
                 self.backfill = false;
                 return Ok(false);
             };
             set_status(&self.ctx, self.cfg.id, |s| s.state = "syncing".into());
-            let mb = self.select(&f.path).await?;
+            let mb = match self.select(&f.path).await {
+                Ok(mb) => mb,
+                // 服务器明确不让打开（没权限了、成了空壳）：这次连接里不再补它，接着补别的。当成出错会每次重连都撞在它上面
+                Err(e) if matches!(e.downcast_ref::<ImapErr>(), Some(ImapErr::No(_) | ImapErr::Bad(_))) => {
+                    crate::applog::warn(&format!("账号 {} 补旧邮件：文件夹（{}）服务器不让打开，先跳过：{e}", self.cfg.id, f.role));
+                    self.backfill_skip.insert(f.id);
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            };
             if mb.uid_validity.unwrap_or(0) as i64 != f.uidvalidity {
                 // 服务器重建了这个文件夹：留给完整同步处理
                 self.backfill = false;
                 return Ok(false);
             }
             let found: HashSet<u32> = if want == 0 {
-                self.sess().uid_search("ALL").await?
+                tmo(90, self.sess().uid_search("ALL")).await?
             } else {
                 let since = chrono::Utc::now() - chrono::Duration::days(want);
                 let q = format!("SINCE {}", since.format("%d-%b-%Y"));
-                self.sess().uid_search(&q).await?
+                tmo(90, self.sess().uid_search(&q)).await?
             };
             let local: HashSet<u32> = {
                 let st = self.ctx.store.lock().unwrap();
@@ -1190,39 +1448,57 @@ impl SessionWorker {
     }
 
     /// 收件箱同步后：预取最新几十封的正文（预览和 AI 要用）
-    async fn after_inbox_sync(&mut self) {
-        let Some(inbox) = self.folder_by_role("inbox") else { return };
+    async fn after_inbox_sync(&mut self) -> Result<()> {
+        let Some(inbox) = self.folder_by_role("inbox") else { return Ok(()) };
+        if PREFETCH_PAUSE.lock().unwrap().get(&self.cfg.id).is_some_and(|until| *until > now()) {
+            return Ok(());
+        }
+        // 先圈出收件箱最新的 PREFETCH 封，再在里面挑还没正文的。以前是「没正文的里面最新的 40 封」：
+        // 每同步一次就往回多取 40 封，几轮下来 30 天内的正文全下载了，和「只预取最新 40 封」不符。
+        // 占位（uid<0，正在移走）不算在内
         let todo: Vec<(i64, u32)> = {
             let st = self.ctx.store.lock().unwrap();
-            let mut q = match st.conn.prepare(
-                "SELECT id, uid FROM messages WHERE folder_id=? AND has_body=0 AND size < 8000000 AND date > ? ORDER BY date DESC LIMIT ?",
-            ) {
-                Ok(q) => q,
-                Err(_) => return,
-            };
-            let v = q
-                .query_map(params![inbox.id, now() - 30 * 86400, PREFETCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map(|it| it.filter_map(|x| x.ok()).collect())
-                .unwrap_or_default();
+            let mut q = st.conn.prepare(
+                "SELECT id, uid FROM (SELECT id, uid, has_body, size, date FROM messages WHERE folder_id=?1 AND uid>0 ORDER BY date DESC LIMIT ?3)
+                 WHERE has_body=0 AND size < 8000000 AND date > ?2",
+            )?;
+            let v = q.query_map(params![inbox.id, now() - 30 * 86400, PREFETCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|x| x.ok()).collect();
             v
         };
         for (id, uid) in todo {
-            if self.quick_ops().await.is_err() {
-                break;
+            if PREFETCH_COOL.lock().unwrap().get(&id).is_some_and(|until| *until > now()) {
+                continue;
             }
-            if self.fetch_body(id, &inbox.path, uid).await.is_err() {
-                break;
+            self.quick_ops().await?;
+            match self.fetch_body(id, &inbox.path, uid).await {
+                Ok(()) => {}
+                // 连接坏了：往上报，断开重连（接着用这条连接，后面的回应会错位）。
+                // 这一封 6 小时内不再自动取，这个账号半小时内不再自动预取
+                Err(e) if conn_broken(&e) => {
+                    let mut cool = PREFETCH_COOL.lock().unwrap();
+                    cool.retain(|_, until| *until > now());
+                    cool.insert(id, now() + 6 * 3600);
+                    drop(cool);
+                    PREFETCH_PAUSE.lock().unwrap().insert(self.cfg.id, now() + 1800);
+                    return Err(e);
+                }
+                // 只是这一封取不到（服务器上没了、解析不了）：跳过它，别连累后面的
+                Err(e) => {
+                    crate::applog::warn(&format!("预取正文：有一封取不到，跳过：{e}"));
+                    continue;
+                }
             }
             crate::ai::code_ready(&self.ctx, id);
             let _ = self.ctx.ai_tx.send(crate::ai::Job::Auto(id));
         }
+        Ok(())
     }
 
     async fn fetch_body(&mut self, msg_id: i64, path: &str, uid: u32) -> Result<()> {
         if self.selected != path {
             self.select(path).await?;
         }
-        let fetches: Vec<async_imap::types::Fetch> = self.sess().uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect().await?;
+        let fetches: Vec<async_imap::types::Fetch> = tmo_all(300, self.sess().uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")).await?;
         let raw = fetches.iter().find_map(|f| f.body().map(|b| b.to_vec())).ok_or_else(|| anyhow!("{}", crate::i18n::t("服务器上找不到这封邮件了", "This email is no longer on the server")))?;
         store_body(&self.ctx, msg_id, &raw)?;
         // 带 PDF / XML / OFD / 压缩包的：后台看一下里面有没有发票（发票台账）
@@ -1238,7 +1514,8 @@ impl SessionWorker {
                 let failed_conn = r.as_ref().err().map(|e| e.downcast_ref::<async_imap::error::Error>().is_some()).unwrap_or(false);
                 let _ = reply.send(r.as_ref().map(|_| ()).map_err(|e| e.to_string()));
                 if failed_conn {
-                    return Err(anyhow!("{}", crate::i18n::t("取正文时连接出错", "Connection error while fetching the email body")));
+                    // 原样往上报（别换成一句文字）：外层要靠错误的类型判断连接还能不能用
+                    return r;
                 }
             }
             Op::Flags { path, uids, flag, add } => {
@@ -1246,6 +1523,10 @@ impl SessionWorker {
                     return Ok(());
                 }
                 match self.select(&path).await {
+                    Ok(mb) if self.rebuilt_since(&path, &mb) => {
+                        crate::applog::warn("要标记的文件夹已被服务器重建，旧编号不能用了，放弃这次标记");
+                        return Ok(());
+                    }
                     Ok(_) => {}
                     // 服务器明确拒绝打开这个文件夹（NO）：离线时标的，之后文件夹在别处被删了 / 改名了，或者只剩个不能打开的空壳。
                     // 这个标记没地方做了，丢掉（连接本身是好的）。当成出错会断线重连，重连后完整同步里又先做它（quick_ops 不限次数），
@@ -1258,7 +1539,18 @@ impl SessionWorker {
                 }
                 let q = format!("{}FLAGS.SILENT ({})", if add { "+" } else { "-" }, flag);
                 for set in uid_sets(&uids) {
-                    let _: Vec<_> = self.sess().uid_store(&set, &q).await?.try_collect().await?;
+                    match tmo_all(90, self.sess().uid_store(&set, &q)).await {
+                        Ok(v) => {
+                            let _: Vec<async_imap::types::Fetch> = v;
+                        }
+                        // 服务器明确不让改（只读的共享文件夹等）：连接是好的，这个标记做不了就放弃。
+                        // 本机显示的已读 / 星标下次对账会按服务器的改回去
+                        Err(e @ (ImapErr::No(_) | ImapErr::Bad(_))) => {
+                            crate::applog::warn(&format!("标记已读 / 星标被服务器拒绝（文件夹可能是只读的），放弃这次标记：{e}"));
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
             _ => {}
@@ -1270,12 +1562,13 @@ impl SessionWorker {
     /// 记一笔，下一次同步会再对
     async fn refresh_folders_after(&mut self, what: &str) {
         if let Err(e) = self.sync_folder_list().await {
+            self.broken |= conn_broken(&e);
             log_line(&self.ctx, self.cfg.id, tr!("{what}已经办成，刷新文件夹清单没成功，稍后会再同步：{e}", "{what} went through, but refreshing the folder list failed; it will sync again later: {e}"));
         }
     }
 
     async fn hierarchy_delimiter(&mut self) -> Result<String> {
-        let names: Vec<async_imap::types::Name> = self.sess().list(Some(""), Some("%")).await?.try_collect().await?;
+        let names: Vec<async_imap::types::Name> = tmo_all(60, self.sess().list(Some(""), Some("%"))).await?;
         Ok(names.iter().find_map(|n| n.delimiter()).unwrap_or("/").to_string())
     }
 
@@ -1325,7 +1618,10 @@ impl SessionWorker {
         let encoded = text::encode_mutf7(&name);
         let path = parent.map(|p| format!("{p}{delimiter}{encoded}")).unwrap_or(encoded);
         self.no_such_folder(&path, &name)?;
-        self.sess().create(&path).await.map_err(|e| anyhow!(tr!("创建文件夹「{name}」失败：{e}", "Couldn't create folder \"{name}\": {e}")))?;
+        tmo(60, self.sess().create(&path)).await.map_err(|e| {
+            let m = tr!("创建文件夹「{name}」失败：{e}", "Couldn't create folder \"{name}\": {e}");
+            anyhow::Error::from(e).context(m)
+        })?;
         self.refresh_folders_after(crate::i18n::t("新建文件夹", "Creating the folder")).await;
         Ok(())
     }
@@ -1344,9 +1640,16 @@ impl SessionWorker {
         }
         let old_prefix = format!("{path}{delimiter}");
         if self.selected == path || self.selected.starts_with(&old_prefix) {
-            let _ = self.select("INBOX").await;
+            if let Err(e) = self.select("INBOX").await {
+                if conn_broken(&e) {
+                    return Err(e);
+                }
+            }
         }
-        self.sess().rename(&path, &new_path).await.map_err(|e| anyhow!(tr!("重命名文件夹失败：{e}", "Couldn't rename folder: {e}")))?;
+        tmo(60, self.sess().rename(&path, &new_path)).await.map_err(|e| {
+            let m = tr!("重命名文件夹失败：{e}", "Couldn't rename folder: {e}");
+            anyhow::Error::from(e).context(m)
+        })?;
         let new_prefix = format!("{new_path}{delimiter}");
         {
             let st = self.ctx.store.lock().unwrap();
@@ -1407,9 +1710,16 @@ impl SessionWorker {
             return Err(anyhow!("{}", crate::i18n::t("这个文件夹里还有子文件夹，先删掉里面的子文件夹", "This folder has subfolders. Delete them first.")));
         }
         if self.selected == path || self.selected.starts_with(&prefix) {
-            let _ = self.select("INBOX").await;
+            if let Err(e) = self.select("INBOX").await {
+                if conn_broken(&e) {
+                    return Err(e);
+                }
+            }
         }
-        self.sess().delete(&path).await.map_err(|e| anyhow!(tr!("删除文件夹失败：{e}", "Couldn't delete folder: {e}")))?;
+        tmo(60, self.sess().delete(&path)).await.map_err(|e| {
+            let m = tr!("删除文件夹失败：{e}", "Couldn't delete folder: {e}");
+            anyhow::Error::from(e).context(m)
+        })?;
         self.selected.clear();
         self.refresh_folders_after(crate::i18n::t("删除文件夹", "Deleting the folder")).await;
         Ok(())
@@ -1423,29 +1733,123 @@ impl SessionWorker {
                     return Ok(());
                 }
                 let mut exists = {
-                    let names: Vec<async_imap::types::Name> = self.sess().list(Some(""), Some(&to)).await?.try_collect().await?;
+                    let names: Vec<async_imap::types::Name> = tmo_all(60, self.sess().list(Some(""), Some(&to))).await?;
                     !names.is_empty()
                 };
                 if !exists {
                     // 有的服务器（实测 Stalwart）按名字单查中文文件夹查不到，其实是有的：再对一遍完整清单，
                     // 不然会去建一个已经存在的文件夹，服务器的报错又带中文、解析不了，被当成断线反复重连
-                    let all: Vec<async_imap::types::Name> = self.sess().list(Some(""), Some("*")).await?.try_collect().await?;
+                    let all: Vec<async_imap::types::Name> = tmo_all(60, self.sess().list(Some(""), Some("*"))).await?;
                     exists = all.iter().any(|n| n.name() == to);
+                }
+                let mut to = to;
+                if !exists {
+                    // 目标在服务器上没有。先别急着建：可能是系统文件夹改名了（Gmail 换界面语言后「已删除」「垃圾邮件」这些的名字都会变），
+                    // 照旧名字建一个，Gmail 里就凭空多出一个标签，信也没进真正的「已删除」。
+                    // 重新对一遍清单，同一个用途（已删除 / 归档 / 垃圾邮件…）现在叫别的名字的话，改投到那儿
+                    let role: String = {
+                        let st = self.ctx.store.lock().unwrap();
+                        st.conn.query_row("SELECT role FROM folders WHERE account_id=? AND path=?", params![self.cfg.id, to], |r| r.get(0)).unwrap_or_default()
+                    };
+                    if !role.is_empty() {
+                        self.sync_folder_list().await?;
+                        let now_at: Option<(i64, String)> = {
+                            let st = self.ctx.store.lock().unwrap();
+                            st.conn.query_row("SELECT id, path FROM folders WHERE account_id=? AND role=? AND path<>? ORDER BY id DESC LIMIT 1", params![self.cfg.id, role, to], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+                        };
+                        if let Some((new_id, new_path)) = now_at {
+                            let all: Vec<async_imap::types::Name> = tmo_all(60, self.sess().list(Some(""), Some("*"))).await?;
+                            if all.iter().any(|n| n.name() == new_path) {
+                                crate::applog::info(&format!("账号 {} 的「{role}」文件夹在服务器上换了名字，这次移动改投到新的那个", self.cfg.id));
+                                {
+                                    let st = self.ctx.store.lock().unwrap();
+                                    for id in &ids {
+                                        st.conn.execute("UPDATE messages SET folder_id=? WHERE id=? AND uid<0", params![new_id, id])?;
+                                    }
+                                    st.refresh_counts(self.cfg.id)?;
+                                }
+                                // 占位挪走了，旧名字那一行本机文件夹可以清掉了（再对一遍清单就会删）：不然下次删信还会先找到它
+                                self.sync_folder_list().await?;
+                                to = new_path;
+                                exists = true;
+                            }
+                        }
+                    }
                 }
                 if !exists {
                     // 没有归档文件夹的邮箱（如 Stalwart 默认）：先建再移
-                    self.sess().create(&to).await.map_err(|e| anyhow!(tr!("创建文件夹「{to}」失败：{e}", "Couldn't create folder \"{to}\": {e}")))?;
+                    tmo(60, self.sess().create(&to)).await.map_err(|e| {
+                        let m = tr!("创建文件夹「{to}」失败：{e}", "Couldn't create folder \"{to}\": {e}");
+                        anyhow::Error::from(e).context(m)
+                    })?;
                     self.sync_folder_list().await?;
                 }
-                self.select(&from).await?;
+                let sets = uid_sets(&uids);
+                let key = |set: &str| format!("{from}\n{to}\n{set}");
+                // 上一次复制命令发出去了、回应没等到的批次：先去目标文件夹一封封核对在不在。
+                // 都在 = 复制过了，只补删原件；确实不在 = 没复制，照常复制；核对不了 = 不敢再自动复制（会一封变几封），这次移动作废。
+                // 「不确定」的记号核对完才抹掉：核对到一半断线，下次还要再核
+                if !self.caps.contains("MOVE") {
+                    let id_of: HashMap<u32, i64> = uids.iter().copied().zip(ids.iter().copied()).collect();
+                    for set in &sets {
+                        let k = key(set);
+                        if !self.copy_unsure.contains(&k) {
+                            continue;
+                        }
+                        let set_ids: Vec<i64> = set_uids(set, &uids).iter().filter_map(|u| id_of.get(u).copied()).collect();
+                        match self.already_copied(&to, &set_ids).await? {
+                            Some(true) => {
+                                self.copied.insert(k.clone());
+                            }
+                            Some(false) => {}
+                            None => {
+                                log_line(&self.ctx, self.cfg.id, crate::i18n::t("有一次移动没等到服务器的回应，也核对不了结果：邮件已放回原文件夹，目标文件夹里可能已经有一份，请看一下", "A move got no reply from the server and its result couldn't be verified. The emails are back in their original folder; the target folder may already hold a copy. Please check.").into());
+                                self.forget_copies(&Op::Move { from: from.clone(), uids: vec![], to: to.clone(), ids: vec![] });
+                                rollback_move(&self.ctx, self.cfg.id, &ids);
+                                return Ok(());
+                            }
+                        }
+                        self.copy_unsure.remove(&k);
+                    }
+                }
+                let mb = self.select(&from).await?;
+                if self.rebuilt_since(&from, &mb) {
+                    // 原文件夹被服务器重建了：这些编号现在可能是别的信，不能照着移。占位删掉，信在哪儿由同步按服务器的来
+                    crate::applog::warn("要移走邮件的文件夹已被服务器重建，旧编号不能用了，这次移动作废");
+                    self.forget_copies(&Op::Move { from: from.clone(), uids: vec![], to: to.clone(), ids: vec![] });
+                    let left = self.placeholders_left(&ids);
+                    if !left.is_empty() {
+                        let st = self.ctx.store.lock().unwrap();
+                        st.delete_messages(&left)?;
+                        st.refresh_counts(self.cfg.id)?;
+                    }
+                    return Ok(());
+                }
                 // 分批发：一次几千个 UID 拼成的命令有的服务器会拒收。重试时已经移走的 UID 在原文件夹里不存在，服务器按空操作处理
-                for set in uid_sets(&uids) {
+                for set in sets {
                     if self.caps.contains("MOVE") {
-                        self.sess().uid_mv(&set, &to).await?;
+                        tmo(180, self.sess().uid_mv(&set, &to)).await?;
                     } else {
-                        self.sess().uid_copy(&set, &to).await?;
-                        let _: Vec<_> = self.sess().uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+                        // 复制 → 标删除 → 清除，三步。复制成了、后两步没成（超时、断线）时整个操作会重来：
+                        // 记着这一批已经复制过，重来时不再复制，否则目标文件夹里一封变两三封
+                        let k = key(&set);
+                        if !self.copied.contains(&k) {
+                            match tmo(180, self.sess().uid_copy(&set, &to)).await {
+                                Ok(_) => {
+                                    self.copied.insert(k.clone());
+                                }
+                                Err(e) => {
+                                    // 服务器明说没复制（NO / BAD）就是没复制；别的错（超时、断线）是「不知道」
+                                    if !matches!(e, ImapErr::No(_) | ImapErr::Bad(_)) {
+                                        self.copy_unsure.insert(k);
+                                    }
+                                    return Err(e.into());
+                                }
+                            }
+                        }
+                        let _: Vec<_> = tmo_all(90, self.sess().uid_store(&set, "+FLAGS.SILENT (\\Deleted)")).await?;
                         self.expunge(&set, &uids).await?;
+                        self.copied.remove(&k);
                     }
                 }
                 // 同步目标文件夹，按 Message-ID 对上占位；对不上的（没有 Message-ID）删掉占位，用服务器上的新副本
@@ -1477,9 +1881,13 @@ impl SessionWorker {
                 if uids.is_empty() {
                     return Ok(());
                 }
-                self.select(&path).await?;
+                let mb = self.select(&path).await?;
+                if self.rebuilt_since(&path, &mb) {
+                    crate::applog::warn("要彻底删除邮件的文件夹已被服务器重建，旧编号不能用了，这次删除作废（宁可不删，不能删错）");
+                    return Ok(());
+                }
                 for set in uid_sets(&uids) {
-                    let _: Vec<_> = self.sess().uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+                    let _: Vec<_> = tmo_all(90, self.sess().uid_store(&set, "+FLAGS.SILENT (\\Deleted)")).await?;
                     self.expunge(&set, &uids).await?;
                 }
             }
@@ -1488,36 +1896,59 @@ impl SessionWorker {
                 if reply.is_closed() {
                     return Ok(());
                 }
-                let r = self.create_folder(parent, name).await.map_err(|e| e.to_string());
-                let _ = reply.send(r);
+                let r = self.create_folder(parent, name).await;
+                // 界面照常收到「没办成」；连接要是坏了，记下来由 run_ops 断开重连，别接着用
+                self.broken |= r.as_ref().err().is_some_and(conn_broken);
+                let _ = reply.send(r.map_err(|e| e.to_string()));
             }
             Op::FolderRename { path, name, reply } => {
                 // 界面那头等超时、已经告诉用户「没办成」了：就真的不办，免得过几分钟文件夹自己没了
                 if reply.is_closed() {
                     return Ok(());
                 }
-                let r = self.rename_folder(path, name).await.map_err(|e| e.to_string());
-                let _ = reply.send(r);
+                let r = self.rename_folder(path, name).await;
+                self.broken |= r.as_ref().err().is_some_and(conn_broken);
+                let _ = reply.send(r.map_err(|e| e.to_string()));
             }
             Op::FolderDelete { path, reply } => {
                 // 界面那头等超时、已经告诉用户「没办成」了：就真的不办，免得过几分钟文件夹自己没了
                 if reply.is_closed() {
                     return Ok(());
                 }
-                let r = self.delete_folder(path).await.map_err(|e| e.to_string());
-                let _ = reply.send(r);
+                let r = self.delete_folder(path).await;
+                self.broken |= r.as_ref().err().is_some_and(conn_broken);
+                let _ = reply.send(r.map_err(|e| e.to_string()));
             }
-            Op::Empty { path } => {
-                if self.select(&path).await?.exists > 0 {
-                    let _: Vec<_> = self.sess().uid_store("1:*", "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+            Op::Empty { path, upto, uv, at } => {
+                if upto == 0 && now() - at > 60 {
+                    log_line(&self.ctx, self.cfg.id, crate::i18n::t("离线时点的「清空」没有执行（这期间可能进了新信），需要的话请再点一次", "An \"Empty\" requested while offline was not carried out (new mail may have arrived since). Click it again if you still want it.").into());
+                    return Ok(());
+                }
+                let mb = self.select(&path).await?;
+                if uv != 0 && mb.uid_validity.is_some_and(|v| v as i64 != uv) {
+                    crate::applog::warn("要清空的文件夹已被服务器重建，这次清空作废（里面现在的信用户没确认过）");
+                    return Ok(());
+                }
+                if mb.exists > 0 && upto > 0 {
+                    // 只清到点清空那一刻为止：这个操作可能排了很久才轮到（离线），也可能是超时后的重试，
+                    // 这期间新进来的信（垃圾邮件里可能有被误判的正常信）用户没见过，不能跟着永久删除
+                    let set = format!("1:{upto}");
+                    let ours: Vec<u32> = tmo(90, self.sess().uid_search(format!("UID {set}"))).await?.into_iter().filter(|u| *u <= upto).collect();
+                    for s in uid_sets(&ours) {
+                        let _: Vec<_> = tmo_all(90, self.sess().uid_store(&s, "+FLAGS.SILENT (\\Deleted)")).await?;
+                        self.expunge(&s, &ours).await?;
+                    }
+                } else if mb.exists > 0 {
+                    let _: Vec<_> = tmo_all(90, self.sess().uid_store("1:*", "+FLAGS.SILENT (\\Deleted)")).await?;
                     // 整个文件夹都要清，普通 EXPUNGE 也不会误伤
-                    let _: Vec<_> = self.sess().expunge().await?.try_collect().await?;
+                    let _: Vec<_> = tmo_all(180, self.sess().expunge()).await?;
                 }
                 // 点清空之后才挪进来的（删除的占位后来对上了 UID）服务器上也清掉了，本地一起删；撤销窗口里的不动
                 if let Some(fid) = self.folder_id_by_path(&path) {
                     let st = self.ctx.store.lock().unwrap();
-                    let mut q = st.conn.prepare("SELECT id FROM messages WHERE folder_id=? AND uid>0 AND moving=0")?;
-                    let ids: Vec<i64> = q.query_map([fid], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+                    // 有范围时只删范围以内的：范围之后的信服务器上没清
+                    let mut q = st.conn.prepare("SELECT id FROM messages WHERE folder_id=?1 AND uid>0 AND moving=0 AND (?2=0 OR uid<=?2)")?;
+                    let ids: Vec<i64> = q.query_map(params![fid, upto], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
                     drop(q);
                     if !ids.is_empty() {
                         st.delete_messages(&ids)?;
@@ -1527,12 +1958,21 @@ impl SessionWorker {
                     }
                 }
             }
-            Op::Append { role, raw } => {
+            Op::Append { role, raw, retry } => {
                 if let Some(f) = self.folder_by_role(role) {
                     let flags = if role == "drafts" { "(\\Seen \\Draft)" } else { "(\\Seen)" };
-                    self.sess().append(&f.path, Some(flags), None, &raw).await?;
+                    // 重试：上一次可能已经存上了、只是回应没等到。按 Message-ID 查一下，在就不再存第二份
+                    let mut there = false;
+                    if retry {
+                        self.select(&f.path).await?;
+                        there = self.has_msgid(&mime::parse_head(&raw).msgid).await?;
+                    }
+                    if !there {
+                        tmo(300, self.sess().append(&f.path, Some(flags), None, &raw)).await?;
+                    }
                     // 已经存上了：后面的同步出错不能算这个操作失败，否则重连后会再存一份。连接真断了的话下一个操作会发现
                     if let Err(e) = self.sync_folder(&f, false).await {
+                        self.broken |= conn_broken(&e);
                         crate::applog::warn(&format!("已存到「{role}」，随后的同步没成功，稍后会再同步：{e}"));
                     }
                 }
@@ -1542,7 +1982,7 @@ impl SessionWorker {
                     return Ok(());
                 }
                 let flags = if seen { Some("(\\Seen)") } else { None };
-                match self.sess().append(&path, flags, None, &raw).await {
+                match tmo(300, self.sess().append(&path, flags, None, &raw)).await {
                     Ok(()) => {
                         let _ = reply.send(Ok(()));
                     }
@@ -1598,23 +2038,25 @@ impl SessionWorker {
     /// 包括用户在别的客户端标了、还没清的：先把那些的标记暂时去掉，清完再标回去
     async fn expunge(&mut self, set: &str, ours: &[u32]) -> Result<()> {
         if self.caps.contains("UIDPLUS") {
-            let _: Vec<_> = self.sess().uid_expunge(set).await?.try_collect().await?;
+            let _: Vec<_> = tmo_all(180, self.sess().uid_expunge(set)).await?;
             return Ok(());
         }
-        let marked: HashSet<u32> = self.sess().uid_search("DELETED").await?;
+        let marked: HashSet<u32> = tmo(90, self.sess().uid_search("DELETED")).await?;
         let ours: HashSet<u32> = ours.iter().copied().collect();
         let mut others: Vec<u32> = marked.difference(&ours).copied().collect();
         others.sort_unstable();
         for set in uid_sets(&others) {
-            let _: Vec<_> = self.sess().uid_store(&set, "-FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+            let _: Vec<_> = tmo_all(90, self.sess().uid_store(&set, "-FLAGS.SILENT (\\Deleted)")).await?;
         }
-        let r: Result<()> = match self.sess().expunge().await {
-            Ok(st) => st.try_collect::<Vec<_>>().await.map(|_| ()).map_err(Into::into),
-            Err(e) => Err(e.into()),
-        };
+        let r: Result<()> = tmo_all(180, self.sess().expunge()).await.map(|_: Vec<_>| ()).map_err(Into::into);
+        // 清除时连接坏了（超时、断线）：这条连接上不能再发命令，直接往上报。别处那些删除标记这次没还回去——
+        // 它们只是「没被标成待删」，信都在，不会丢
+        if r.as_ref().err().is_some_and(conn_broken) {
+            return r;
+        }
         // 不管清没清成，都把别处的删除标记还回去
         for set in uid_sets(&others) {
-            let _: Vec<_> = self.sess().uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect().await?;
+            let _: Vec<_> = tmo_all(90, self.sess().uid_store(&set, "+FLAGS.SILENT (\\Deleted)")).await?;
         }
         r?;
         Ok(())
@@ -1632,9 +2074,10 @@ impl SessionWorker {
         if self.selected != f.path {
             self.select(&f.path).await?;
         }
-        let mut all: Vec<u32> = self.sess().uid_search("ALL").await?.into_iter().collect();
+        let mut all: Vec<u32> = tmo(90, self.sess().uid_search("ALL")).await?.into_iter().collect();
         all.sort_unstable_by(|a, b| b.cmp(a));
-        all.truncate(n);
+        // 多取 10 封：移完到现在这一会儿要是正好又进来了新信，只取 n 封会取到新信、把移进来的那封挤掉
+        all.truncate(n + 10);
         let local: HashSet<u32> = {
             let st = self.ctx.store.lock().unwrap();
             let mut q = st.conn.prepare("SELECT uid FROM messages WHERE folder_id=? AND uid>0")?;
@@ -1671,17 +2114,17 @@ impl SessionWorker {
         let ascii = toks.iter().all(|t| t.is_ascii());
         let expr = toks.iter().map(|t| format!("TEXT \"{t}\"")).collect::<Vec<_>>().join(" ");
         let found: HashSet<u32> = if ascii {
-            match self.sess().uid_search(&expr).await {
+            match tmo(90, self.sess().uid_search(&expr)).await {
                 Ok(s) => s,
                 Err(e @ (async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_))) => return Err(RemoteErr::Proto(e.to_string())),
                 Err(e) => return Err(RemoteErr::Conn(e.into())),
             }
         } else {
             let utf8 = format!("CHARSET UTF-8 {expr}");
-            match self.sess().uid_search(&utf8).await {
+            match tmo(90, self.sess().uid_search(&utf8)).await {
                 Ok(s) => s,
                 Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
-                    match self.sess().uid_search(&expr).await {
+                    match tmo(90, self.sess().uid_search(&expr)).await {
                         Ok(s) => s,
                         Err(async_imap::error::Error::No(_)) | Err(async_imap::error::Error::Bad(_)) => {
                             return Err(RemoteErr::Proto(tr!(
@@ -1701,18 +2144,37 @@ impl SessionWorker {
         let mut uids: Vec<u32> = found.into_iter().collect();
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.truncate(80);
+        // 正常收信是从「本机最新一封的编号」往后找新信的。搜索要是把一封更新的信直接放进库，夹在中间还没收的那些就永远不会再收了
+        // （还没同步过的文件夹同理：放进去一封，它就不再按「第一次同步」拉最近 60 天）。
+        // 所以搜到本机进度之后的信、或者这个文件夹还没同步过：先照常同步一遍（该提醒提醒、该跑规则跑规则），搜索只补进度以内缺的
+        let behind = {
+            let st = self.ctx.store.lock().unwrap();
+            let max: i64 = st.conn.query_row("SELECT IFNULL(MAX(uid),0) FROM messages WHERE folder_id=? AND uid>0", [f.id], |r| r.get(0)).unwrap_or(0);
+            f.last_sync == 0 || uids.iter().any(|u| *u as i64 > max)
+        };
+        if behind {
+            let inbox = f.role == "inbox";
+            self.sync_folder(&f, inbox).await.map_err(RemoteErr::Conn)?;
+            // 正文预取（最多 40 封）不在这里做：界面只等搜索 30 秒。记一笔，排队的操作做完后补
+            self.prefetch_due |= inbox;
+            if self.selected != f.path {
+                self.select(&f.path).await.map_err(RemoteErr::Conn)?;
+            }
+        }
         let local: HashMap<u32, i64> = {
             let st = self.ctx.store.lock().unwrap();
             let mut q = st.conn.prepare("SELECT uid, id FROM messages WHERE folder_id=? AND uid>0").map_err(|e| RemoteErr::Conn(e.into()))?;
             let m = q.query_map([f.id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| RemoteErr::Conn(e.into()))?.filter_map(|x| x.ok()).collect();
             m
         };
+        // 同步之后才到的（比本机最新一封还新）留给下一次正常收信；本机一封都没有的文件夹（最近 60 天没信）不受这个限制
+        let top = local.keys().max().copied();
         let mut ids: Vec<i64> = vec![];
         let mut missing: Vec<u32> = vec![];
         for u in uids {
             if let Some(&id) = local.get(&u) {
                 ids.push(id);
-            } else if missing.len() < 40 {
+            } else if missing.len() < 40 && top.is_none_or(|t| u < t) {
                 missing.push(u);
             }
         }
@@ -1773,6 +2235,23 @@ fn uid_sets(uids: &[u32]) -> Vec<String> {
         .collect()
 }
 
+/// Message-ID 去掉尖括号和空白，比对用
+fn norm_msgid(s: &str) -> String {
+    s.trim().trim_start_matches('<').trim_end_matches('>').trim().to_string()
+}
+
+/// `uid_sets` 出来的一段集合写法（"3:5,9"）里到底是 uids 中的哪几个
+fn set_uids(set: &str, uids: &[u32]) -> Vec<u32> {
+    let ranges: Vec<(u32, u32)> = set
+        .split(',')
+        .filter_map(|p| {
+            let (a, b) = p.split_once(':').unwrap_or((p, p));
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .collect();
+    uids.iter().copied().filter(|u| ranges.iter().any(|(a, b)| a <= u && u <= b)).collect()
+}
+
 /// 对账时决定哪些本机邮件真的可以删（issue #26：服务器回的标记清单不全时，本机邮件曾被整批误删、且补不回来）。
 /// `missing` 是标记清单里没有的（本机邮件 id, uid），`still` 是随后按编号搜索时服务器说还在的 uid。
 /// 两次回答有任何一封对不上就返回 None：这一轮一封都不删，下一轮再对；全对得上才返回要删的 id
@@ -1801,6 +2280,53 @@ pub fn store_body(ctx: &Ctx, msg_id: i64, raw: &[u8]) -> Result<()> {
     let body: String = full.text.chars().take(20000).collect();
     st.fts_put(msg_id, &subject, &people, &body)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod set_tests {
+    #[test]
+    fn a_set_maps_back_to_its_own_uids() {
+        let uids = [9, 3, 4, 5, 20, 21, 40];
+        let sets = super::uid_sets(&uids);
+        assert_eq!(sets, vec!["3:5,9,20:21,40".to_string()]);
+        let mut back = super::set_uids(&sets[0], &uids);
+        back.sort_unstable();
+        assert_eq!(back, vec![3, 4, 5, 9, 20, 21, 40]);
+        assert_eq!(super::set_uids("3:4,20", &uids), vec![3, 4, 20]);
+        assert_eq!(super::norm_msgid(" <123@example.com> "), "123@example.com");
+        // 「包含」不算同一个：1123@… 不是 123@…
+        assert_ne!(super::norm_msgid("<1123@example.com>"), super::norm_msgid("<123@example.com>"));
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    #[test]
+    fn temporary_refusals_are_not_wrong_passwords() {
+        use super::login_temporary as t;
+        // 一时不行：过一会儿自己重试
+        assert!(t("no: [UNAVAILABLE] Temporary authentication failure"));
+        assert!(t("no: Too many simultaneous connections. (Failure)"));
+        assert!(t("no: [INUSE] mailbox in use, try again later"));
+        assert!(t("no: LOGIN failed, system busy"));
+        assert!(t("no: 登录过于频繁，请稍后再试"));
+        // 密码 / 授权不对：照旧算授权失效
+        assert!(!t("no: [AUTHENTICATIONFAILED] Invalid credentials (Failure)"));
+        assert!(!t("no: AUTHENTICATE failed."));
+        assert!(!t("no: LOGIN Login error or password error"));
+        assert!(!t("no: Application-specific password required"));
+        // 明说是密码问题的，就算带着「稍后」也不算一时不行
+        assert!(!t("no: [AUTHENTICATIONFAILED] too many failed logins, try again later"));
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_times_out_as_a_broken_connection() {
+        let never = std::future::pending::<std::result::Result<(), super::ImapErr>>();
+        let e = tokio::time::timeout(std::time::Duration::from_secs(5), super::tmo(0, never)).await.unwrap().unwrap_err();
+        assert!(super::conn_broken(&e.into()));
+        assert!(!super::conn_broken(&anyhow::Error::from(super::ImapErr::No("nope".into()))));
+        assert!(!super::conn_broken(&anyhow::anyhow!("这封信不在了")));
+    }
 }
 
 #[cfg(test)]

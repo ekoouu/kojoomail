@@ -24,6 +24,7 @@ export default function UpdateCard() {
   const install = useApp((s) => s.installUpdate)
   const later = useApp((s) => s.dismissUpdate)
   const toast = useApp((s) => s.toast)
+  const portable = useApp((s) => s.portable)
   if (!u) return null
   const items = splitNotes(u.notes)
   const busy = u.phase === 'downloading' || u.phase === 'installing'
@@ -57,7 +58,7 @@ export default function UpdateCard() {
           {u.phase === 'error' && <div className="upd-err">{u.error}</div>}
           <div className="upd-foot">
             <button className="btn" onClick={later}>{L('以后再说', 'Later')}</button>
-            <button className="btn primary" onClick={() => install(u.version)}>{u.phase === 'error' ? L('再试一次', 'Try again') : L('更新并重启', 'Update and restart')}</button>
+            <button className="btn primary" onClick={() => install(u.version)}>{portable ? L('去下载', 'Get it') : u.phase === 'error' ? L('再试一次', 'Try again') : L('更新并重启', 'Update and restart')}</button>
           </div>
         </>
       )}

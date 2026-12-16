@@ -282,7 +282,8 @@ pub async fn digest_overview(ctx: State<'_, Arc<Ctx>>, force: bool) -> Res<Overv
         u.push('\n');
     }
     u += &format!("\n收件箱里没读的通知和订阅：{} 封\n</items>", d.bulk_unread);
-    let text = ai::chat_text(&ctx, &[s.ai_model.clone(), s.ai_model_backup.clone()], &en_answer(OVERVIEW_SYSTEM), &u, 500).await.map_err(e)?;
+    // 概要里有好几个邮箱的标题和摘要：等回答的工夫哪个邮箱被设成不用 AI，就不再往下一家发
+    let text = ai::guarded_all(&ctx, ai::chat_text(&ctx, ai::Tier::Fast, &en_answer(OVERVIEW_SYSTEM), &u, 500)).await.map_err(e)?;
     let out = Overview { text, at: now(), sig };
     let st = ctx.store.lock().unwrap();
     let _ = st.ai_count_up();
@@ -367,10 +368,8 @@ pub async fn ai_ask(ctx: State<'_, Arc<Ctx>>, question: String) -> Res<AskOut> {
     if question.is_empty() {
         return Err(crate::i18n::t("先输入问题", "Type a question first").into());
     }
-    let s = settings::load(&ctx);
-    let fast = [s.ai_model.clone(), s.ai_model_backup.clone()];
     // 1. 问题 → 关键词和时间范围（模型不可用时按标点空格切词兜底）
-    let plan = ai::chat_json(&ctx, &fast, ASK_PLAN, &format!("今天是 {}。\n<q>{}</q>", local_day(now()), text::sanitize_for_llm(&question)), 300).await.ok().map(|x| x.0);
+    let plan = ai::chat_json(&ctx, ai::Tier::Fast, ASK_PLAN, &format!("今天是 {}。\n<q>{}</q>", local_day(now()), text::sanitize_for_llm(&question)), 300).await.ok().map(|x| x.0);
     let mut keywords: Vec<String> = plan
         .as_ref()
         .and_then(|p| p.get("keywords"))
@@ -461,7 +460,7 @@ pub async fn ai_ask(ctx: State<'_, Arc<Ctx>>, question: String) -> Res<AskOut> {
     }
     ctx_text += "</mails>";
     let user = format!("今天是 {}。\n{}\n\n用户的问题：{}", local_day(now()), ctx_text, text::sanitize_for_llm(&question));
-    let answer = ai::chat_text(&ctx, &[s.ai_model.clone(), s.ai_model_fine.clone(), s.ai_model_backup.clone()], &en_answer(ASK_SYSTEM), &user, 800).await.map_err(e)?;
+    let answer = ai::guarded_all(&ctx, ai::chat_text(&ctx, ai::Tier::Ask, &en_answer(ASK_SYSTEM), &user, 800)).await.map_err(e)?;
     // 问邮箱是用户自己点的（和起草回复一样不受每日上限拦），但两次调用都记进用量
     {
         let st = ctx.store.lock().unwrap();
@@ -539,5 +538,5 @@ pub async fn ai_followup(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<String> {
         text::sanitize_for_llm(&body)
     );
     let s = settings::load(&ctx);
-    ai::chat_text(&ctx, &[s.ai_model_fine.clone(), s.ai_model.clone(), s.ai_model_backup.clone()], &ai::with_custom(FOLLOWUP_SYSTEM, &s.ai_custom), &user, 800).await.map_err(e)
+    ai::guarded(Some(id), None, ai::chat_text(&ctx, ai::Tier::Fine, &ai::with_custom(FOLLOWUP_SYSTEM, &s.ai_custom), &user, 800)).await.map_err(e)
 }

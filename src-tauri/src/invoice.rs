@@ -57,6 +57,17 @@ fn rank(source: &str) -> i32 {
 
 /// "123.45" / "1,234.5" / "¥88" → 分
 pub fn cents(s: &str) -> Option<i64> {
+    // 中文输入法下打出来的全角数字、句号先换成半角。以前这些字符是直接丢掉的：
+    // 手工改金额时打成「12。34」，小数点没了，存成 1234 元
+    let s: String = s
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            '。' | '．' | '｡' => '.',
+            '－' | '﹣' | '−' => '-',
+            c => c,
+        })
+        .collect();
     let t: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
     if t.is_empty() || t.matches('.').count() > 1 {
         return None;
@@ -303,7 +314,7 @@ pub fn pdf_text(data: &[u8]) -> Option<String> {
     if data.len() < 5 || &data[..4] != b"%PDF" {
         return None;
     }
-    let dir = std::env::temp_dir().join("KojooMail").join("pdf-text");
+    let dir = crate::tmp_dir().join("pdf-text");
     std::fs::create_dir_all(&dir).ok()?;
     let f = dir.join(format!("{}-{}.pdf", std::process::id(), now_nanos()));
     std::fs::write(&f, data).ok()?;
@@ -1327,6 +1338,16 @@ mod tests {
 <EInvoiceData><SellerInformation><SellerIdNum>91330000SELLER</SellerIdNum><SellerName>杭州卖方科技有限公司</SellerName></SellerInformation>
 <BuyerInformation><BuyerIdNum>91330000BUYER</BuyerIdNum><BuyerName>杭州买方食品有限公司</BuyerName></BuyerInformation>
 <BasicInformation><TotalAmWithoutTax>100.00</TotalAmWithoutTax><TotalTaxAm>6.00</TotalTaxAm><TotalTax-includedAmount>106.00</TotalTax-includedAmount><RequestTime>2026-11-05 10:00:00</RequestTime></BasicInformation></EInvoiceData></EInvoice>"#;
+
+    #[test]
+    fn money_typed_with_chinese_punctuation() {
+        assert_eq!(cents("12。34"), Some(1234));
+        assert_eq!(cents("１２．５"), Some(1250));
+        assert_eq!(cents("¥1,234。5"), Some(123450));
+        assert_eq!(cents("－８８"), Some(-8800));
+        assert_eq!(cents("12.34"), Some(1234));
+        assert_eq!(cents("1。2。3"), None);
+    }
 
     #[test]
     fn money_and_dates() {

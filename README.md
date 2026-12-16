@@ -114,7 +114,7 @@ Windows 任务管理器里的内存（作者日常使用，Windows 11，2026 年
 
 ## AI 怎么配
 
-在「设置 → AI 与模型」选一个服务商，填上你自己的密钥就能用。任何兼容 OpenAI 接口的服务都可以：DeepSeek、通义千问、Kimi、OpenAI 有现成选项，其他兼容接口（包括你自己部署的模型）填地址就行。每天有分析上限，可以自己调。
+在「设置 → AI 与模型」选一个服务商，填上你自己的密钥就能用。任何兼容 OpenAI 接口的服务都可以：DeepSeek、通义千问、Kimi、OpenAI 有现成选项，其他兼容接口（包括你自己部署的模型）填地址就行。可以配好几家：排在前面的优先用，它连不上或报错时自动换下一家；哪家暂时不想用，关掉开关就行，不用删。每天有分析上限，可以自己调。
 
 在「自定义要求」里可以写下你的偏好，比如回复的语气、称呼、更关注哪类信息，AI 写批注、起草回复和跟进邮件时会参考。
 
@@ -135,12 +135,22 @@ Windows 任务管理器里的内存（作者日常使用，Windows 11，2026 年
 | 系统 | 文件 |
 |---|---|
 | Windows 10/11（64 位） | `KojooMail_版本号_x64-setup.exe` |
+| Windows 便携版（免安装，解压就用） | `KojooMail_版本号_x64-portable.zip` |
 | macOS 11 及以上（Apple 芯片和 Intel 芯片通用） | `KojooMail_版本号_universal.dmg` |
 | Linux（x86_64 通用免安装，测试版） | `KojooMail_版本号_amd64.AppImage` |
 | Linux Debian / Ubuntu（x86_64，测试版） | `KojooMail_版本号_amd64.deb` |
 | Linux Fedora / RHEL / openSUSE（x86_64，测试版） | `KojooMail_版本号_x86_64.rpm` |
 
 Windows 和 macOS 版有新版本时会提示你，点一下就能更新。
+
+Windows 上也可以用 [Scoop](https://scoop.sh) 装（装的就是便携版）：
+
+```powershell
+scoop bucket add kojoomail https://github.com/ekoouu/kojoomail
+scoop install kojoomail
+```
+
+便携版把邮件和设置放在程序旁边的 `data` 文件夹里，不写系统目录；更新时下载新的压缩包解压覆盖（Scoop 用 `scoop update kojoomail`）。邮箱密码和 AI 密钥仍然在这台电脑的凭据管理器里，不在文件夹里：拷到另一台电脑后要重新填一次。
 
 > Linux 版目前为测试体验版（基于 Ubuntu 22.04 / glibc 2.35 构建，兼容主流发行版），暂未开启自动更新，也暂未内置 Gmail / Outlook 一键登录（请先使用密码或应用专用密码登录），欢迎在 [#1](https://github.com/ekoouu/kojoomail/issues/1) 反馈使用体验。
 > macOS 版暂时没有苹果开发者签名，第一次打开要去「系统设置 → 隐私与安全性」点「仍要打开」。

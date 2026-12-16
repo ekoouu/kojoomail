@@ -3,6 +3,63 @@
 use crate::Ctx;
 use serde::{Deserialize, Serialize};
 
+/// 一家模型服务（OpenAI 兼容接口）：地址 + 三个模型。密钥不在这里，在系统凭据库（`secret::ai_key_name(id)`）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiService {
+    /// 小写字母数字，建的时候定下来不再变；密钥、运行状态都按它记
+    pub id: String,
+    /// 设置页选的服务商（deepseek / qwen / kimi / openai / newapi / custom）；只用于界面显示
+    pub provider: String,
+    /// 用户自己起的名字；空 = 界面显示服务商名
+    pub name: String,
+    pub base: String,
+    pub model: String,
+    pub model_fine: String,
+    pub model_backup: String,
+    /// 停用：配置和密钥都留着，只是不用它
+    pub enabled: bool,
+    /// 凭据库里那把密钥是给哪个接口存的（`origin()` 的样子）。和现在的地址对不上就不用这把密钥：
+    /// 换了地址、导入了别处的设置、删密钥没删成，都不会把旧密钥发给新地址。
+    /// 只有后端写（存密钥、老设置搬迁、从备份放回密钥时）；界面传回来的值不算数
+    pub key_origin: String,
+}
+
+impl Default for AiService {
+    fn default() -> Self {
+        AiService { id: String::new(), provider: String::new(), name: String::new(), base: String::new(), model: String::new(), model_fine: String::new(), model_backup: String::new(), enabled: true, key_origin: String::new() }
+    }
+}
+
+impl AiService {
+    /// 接口地址里的主机名（小写），显示和写日志用
+    pub fn host(&self) -> String {
+        url::Url::parse(&self.base).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())).unwrap_or_default()
+    }
+
+    /// 这个接口是谁：协议 + 主机 + 端口（小写，端口没写就按协议补上）。密钥跟着它走；地址不像样时是空的
+    pub fn origin(&self) -> String {
+        origin_of(&self.base)
+    }
+
+    /// 凭据库里的密钥是不是给现在这个地址存的
+    pub fn key_fits(&self) -> bool {
+        !self.key_origin.is_empty() && self.key_origin == self.origin()
+    }
+}
+
+pub fn origin_of(base: &str) -> String {
+    let Ok(u) = url::Url::parse(base.trim()) else { return String::new() };
+    match (u.scheme(), u.host_str(), u.port_or_known_default()) {
+        ("http" | "https", Some(h), Some(p)) if !h.is_empty() => format!("{}://{}:{p}", u.scheme(), h.to_ascii_lowercase()),
+        _ => String::new(),
+    }
+}
+
+/// 只有一家的老版本留下的那一家用这个 id：它的密钥还在原来的位置（`secret::AI_KEY`），升级后不用重填
+pub const AI_DEFAULT_ID: &str = "default";
+pub const AI_MAX_SERVICES: usize = 8;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -24,7 +81,11 @@ pub struct Settings {
     /// ask | always
     pub remote_images: String,
     pub undo_send_secs: u32,
-    /// 设置页选的服务商（deepseek / qwen / kimi / openai / newapi / custom）；只用于界面显示，空=按地址猜
+    /// 模型服务，排在前面的优先用；一家整个不行时这一次请求换下一家（`ai.rs` 的 `run`）
+    pub ai_services: Vec<AiService>,
+    /// 老版本那一家已经搬进 ai_services 了（搬过就不再搬：否则用户把服务删光后又会从下面几项里冒出来）
+    pub ai_migrated: bool,
+    /// 以下五项是只有一家时的老字段：现在只跟着 id 为 default 的那一家抄一份（装回旧版还能用），程序自己不再读
     pub ai_provider: String,
     pub ai_base: String,
     pub ai_model: String,
@@ -68,6 +129,8 @@ impl Default for Settings {
             remote_images: "ask".into(),
             undo_send_secs: 5,
             // 默认不接任何服务：用户在设置里选服务商、填密钥后才启用
+            ai_services: vec![],
+            ai_migrated: false,
             ai_provider: String::new(),
             ai_base: String::new(),
             ai_model: String::new(),
@@ -88,6 +151,53 @@ impl Default for Settings {
     }
 }
 
+/// 模型服务这一块理成规矩的样子：老版本的那一家搬进列表、id 理干净去重、老字段跟着 default 那一家抄一份。
+/// 读出来、存进去、导入备份都过一遍
+pub fn normalize_ai(s: &mut Settings) {
+    if !s.ai_migrated {
+        if s.ai_services.is_empty() && (!s.ai_base.trim().is_empty() || !s.ai_provider.is_empty()) {
+            s.ai_services.push(AiService {
+                id: AI_DEFAULT_ID.into(),
+                provider: s.ai_provider.clone(),
+                name: String::new(),
+                base: s.ai_base.clone(),
+                model: s.ai_model.clone(),
+                model_fine: s.ai_model_fine.clone(),
+                model_backup: s.ai_model_backup.clone(),
+                enabled: true,
+                // 老版本换主机时会清密钥：留下来的那把就是给这个地址的
+                key_origin: origin_of(&s.ai_base),
+            });
+        }
+        s.ai_migrated = true;
+    }
+    let mut seen = std::collections::HashSet::new();
+    s.ai_services.retain_mut(|x| {
+        x.id = x.id.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).take(24).collect();
+        x.name = x.name.trim().chars().take(40).collect();
+        x.base = x.base.trim().to_string();
+        x.model = x.model.trim().to_string();
+        x.model_fine = x.model_fine.trim().to_string();
+        x.model_backup = x.model_backup.trim().to_string();
+        !x.id.is_empty() && seen.insert(x.id.clone())
+    });
+    s.ai_services.truncate(AI_MAX_SERVICES);
+    // 老字段只在 default 那家开着、密钥也对得上时才抄：旧版不认识「停用」，抄过去的话装回旧版会接着往停用的那家发邮件
+    let d = s.ai_services.iter().find(|x| x.id == AI_DEFAULT_ID && x.enabled && x.key_fits()).cloned().unwrap_or_default();
+    s.ai_provider = d.provider;
+    s.ai_base = d.base;
+    s.ai_model = d.model;
+    s.ai_model_fine = d.model_fine;
+    s.ai_model_backup = d.model_backup;
+}
+
+/// 「读出设置 → 改 → 存回去」要整个做完才轮到下一个：拿着它再读。
+/// 不这样的话，两处同时改会互相盖掉（存密钥的那一下把刚停用的服务又存成了开着的）
+pub fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn load(ctx: &Ctx) -> Settings {
     if let Some(s) = ctx.settings_cache.lock().unwrap().clone() {
         return s;
@@ -99,6 +209,7 @@ pub fn load(ctx: &Ctx) -> Settings {
     if !s.mcp_read {
         s.mcp_write = false;
     }
+    normalize_ai(&mut s);
     crate::i18n::apply(&s.language);
     crate::net::configure(&s.proxy_mode, &s.proxy_addr);
     *ctx.settings_cache.lock().unwrap() = Some(s.clone());
@@ -111,7 +222,8 @@ pub fn save(ctx: &Ctx, s: &Settings) -> anyhow::Result<()> {
     s.ai_daily_limit = s.ai_daily_limit.clamp(0, 5000);
     s.undo_send_secs = s.undo_send_secs.min(30);
     s.ai_custom = s.ai_custom.trim().chars().take(500).collect();
-    if !["auto", "zh", "en"].contains(&s.language.as_str()) {
+    normalize_ai(&mut s);
+    if!["auto", "zh", "en"].contains(&s.language.as_str()) {
         s.language = "auto".into();
     }
     if !["system", "off", "custom"].contains(&s.proxy_mode.as_str()) {
@@ -153,11 +265,87 @@ pub fn keep_legacy_ai(ctx: &Ctx) {
         return;
     }
     let mut s = load(ctx);
+    // 读出来时已经标成「搬过了」（当时老字段是空的）：填上老字段后要让它重新搬一次
+    s.ai_migrated = false;
+    s.ai_services.clear();
     s.ai_base = "https://s.lconai.com/v1".into();
     s.ai_model = "claude-haiku-5-5".into();
     s.ai_model_fine = "claude-opus-5-5".into();
     s.ai_model_backup = "deepseek-v4-flash".into();
     if let Err(e) = save(ctx, &s) {
         crate::applog::warn(&format!("保存旧版 AI 设置失败：{e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_single_service_moves_into_the_list_once() {
+        // 老版本存下来的设置：只有老字段
+        let mut s: Settings = serde_json::from_str(r#"{"aiProvider":"deepseek","aiBase":"https://api.deepseek.com/v1","aiModel":"a","aiModelFine":"b","aiModelBackup":"c"}"#).unwrap();
+        normalize_ai(&mut s);
+        assert_eq!(s.ai_services.len(), 1);
+        let d = &s.ai_services[0];
+        assert_eq!((d.id.as_str(), d.base.as_str(), d.model.as_str(), d.model_fine.as_str(), d.model_backup.as_str(), d.enabled), (AI_DEFAULT_ID, "https://api.deepseek.com/v1", "a", "b", "c", true));
+        assert_eq!(d.host(), "api.deepseek.com");
+        assert_eq!(d.key_origin, "https://api.deepseek.com:443");
+        assert!(d.key_fits());
+        assert_eq!(s.ai_base, "https://api.deepseek.com/v1");
+        // 用户把服务删光：老字段跟着清空，再读也不会又冒出来
+        s.ai_services.clear();
+        normalize_ai(&mut s);
+        assert!(s.ai_services.is_empty() && s.ai_base.is_empty() && s.ai_model.is_empty());
+        let mut again: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        normalize_ai(&mut again);
+        assert!(again.ai_services.is_empty());
+    }
+
+    #[test]
+    fn list_is_cleaned_and_old_fields_follow_default() {
+        let svc = |id: &str, base: &str| AiService { id: id.into(), base: base.into(), model: " m ".into(), key_origin: origin_of(base), ..Default::default() };
+        let mut s = Settings { ai_migrated: true, ai_base: "https://stale.example/v1".into(), ..Default::default() };
+        s.ai_services = vec![svc("B2 x!", "https://b.example/v1 "), svc("default", "https://a.example/v1"), svc("default", "https://dup.example/v1"), svc("", "https://noid.example/v1")];
+        normalize_ai(&mut s);
+        let ids: Vec<&str> = s.ai_services.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["2x", "default"]);
+        assert_eq!(s.ai_services[0].base, "https://b.example/v1");
+        assert_eq!(s.ai_services[0].model, "m");
+        // 老字段抄的是 default 那一家，不是排第一的
+        assert_eq!(s.ai_base, "https://a.example/v1");
+        // default 那一家停用了 / 密钥不是给现在这个地址的：老字段清空（旧版不认识停用，装回旧版不能接着往它那儿发）
+        s.ai_services[1].enabled = false;
+        normalize_ai(&mut s);
+        assert!(s.ai_base.is_empty() && s.ai_model.is_empty());
+        s.ai_services[1].enabled = true;
+        normalize_ai(&mut s);
+        assert_eq!(s.ai_base, "https://a.example/v1");
+        s.ai_services[1].base = "https://a.example:8443/v1".into();
+        normalize_ai(&mut s);
+        assert!(s.ai_base.is_empty());
+        // 没有 default 那一家：老字段是空的
+        s.ai_services.retain(|x| x.id != AI_DEFAULT_ID);
+        normalize_ai(&mut s);
+        assert!(s.ai_base.is_empty());
+        // 最多留这么多家
+        s.ai_services = (0..20).map(|i| svc(&format!("s{i}"), "https://x.example/v1")).collect();
+        normalize_ai(&mut s);
+        assert_eq!(s.ai_services.len(), AI_MAX_SERVICES);
+    }
+
+    #[test]
+    fn origin_tells_endpoints_apart() {
+        assert_eq!(origin_of("https://API.Example.com/v1"), "https://api.example.com:443");
+        assert_eq!(origin_of(" https://api.example.com:443/other "), "https://api.example.com:443");
+        // 端口、协议不同就是另一个接口
+        assert_ne!(origin_of("http://127.0.0.1:8000/v1"), origin_of("http://127.0.0.1:9000/v1"));
+        assert_ne!(origin_of("https://api.example.com/v1"), origin_of("http://api.example.com/v1"));
+        // 不像样的地址：没有身份，什么密钥都对不上
+        for bad in ["", "api.example.com/v1", "ftp://x.example/v1", "https://"] {
+            assert_eq!(origin_of(bad), "", "{bad}");
+        }
+        let x = AiService { base: "not a url".into(), key_origin: String::new(), ..Default::default() };
+        assert!(!x.key_fits());
     }
 }

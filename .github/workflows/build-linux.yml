@@ -70,3 +70,47 @@ jobs:
           name: kojoomail-linux-${{ github.run_number }}
           path: src-tauri/target/release/bundle/linux-dist/*
           if-no-files-found: error
+
+  # Installs the AUR package (kojoomail-bin, see docs/aur.md) on a real Arch Linux:
+  # are the dependency names right, is any library missing, does the hand-written .SRCINFO match makepkg's.
+  # A failure here must not block the other Linux packages, so the job is allowed to fail;
+  # scripts/publish-aur.sh refuses to publish to the AUR unless this job passed.
+  aur-check:
+    needs: build-linux
+    if: ${{ contains(inputs.bundles || 'appimage,deb,rpm', 'deb') }}
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    container: archlinux:base-devel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: kojoomail-linux-${{ github.run_number }}
+          path: dist
+
+      - name: Build and install the AUR package
+        run: |
+          set -euo pipefail
+          DEB=$(ls dist/*.deb | head -1)
+          VER=$(basename "$DEB" | sed -E 's/^KojooMail_(.*)_amd64\.deb$/\1/')
+          bash scripts/aur-gen.sh "$VER" "$DEB" aur
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          # The release page doesn't have this version yet: use the package that was just built as the source
+          cp "$DEB" "aur/kojoomail-${VER}.deb"
+          chown -R builder aur
+          cd aur
+          sudo -u builder makepkg --printsrcinfo > /tmp/srcinfo
+          diff -u .SRCINFO /tmp/srcinfo
+          pacman -Sy --noconfirm
+          sudo -u builder makepkg -s --noconfirm
+          pacman -U --noconfirm kojoomail-bin-*.pkg.tar.zst
+          test -s /usr/share/kojoomail/package-managed
+          test -f /usr/share/applications/kojoomail.desktop
+          if ldd /usr/bin/kojoomail | grep "not found"; then
+            echo "Missing libraries: add the Arch packages that provide them to depends in scripts/aur-gen.sh"
+            exit 1
+          fi

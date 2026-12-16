@@ -70,10 +70,47 @@ pub fn proxy_for(host: &str) -> Option<(String, bool)> {
     pick(&mode, system_proxy, host)
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 把一个错误连同它背后的原因一起写出来。reqwest 的报错自己只说「error sending request for url (…)」，
+/// 真正的原因（连接被拒、域名解析不了、证书不对、代理回了什么）在它里面一层层套着：不写出来，日志里永远看不出为什么连不上
+pub fn why(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let t = c.to_string();
+        if !t.is_empty() && !s.contains(&t) {
+            s.push_str("：");
+            s.push_str(&t);
+        }
+        cur = c.source();
+    }
+    s
+}
+
+/// 只跟着跳到同一个接口（协议 + 主机 + 端口都一样）的地址；跳去别处的不跟，把那个 3xx 原样交回去。
+/// 不这样的话：模型服务回一个 307 / 308 指向别的域名，带着邮件正文的请求会被原样再发到那里，
+/// 而那个地址不在用户配的名单里、也没经过任何核对
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 5 {
+            return attempt.stop();
+        }
+        let same = attempt.previous().last().is_some_and(|prev| {
+            let next = attempt.url();
+            prev.scheme() == next.scheme() && prev.host_str() == next.host_str() && prev.port_or_known_default() == next.port_or_known_default()
+        });
+        if same { attempt.follow() } else { attempt.stop() }
+    })
+}
+
 /// 供 AI / OAuth / Graph 共用的 HTTP 客户端：每次请求实时按当前代理设置和系统代理决定走哪条路，
 /// 不使用 reqwest 默认在启动时拍一次快照的静态系统代理（issue #16：开关代理软件后 AI 连不上）
 pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        // 连接阶段单独限时：不限的话，连不上的主机（包被丢掉、没有拒绝）要等到整个请求超时才知道
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(same_origin_redirects())
         .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(1)
         .proxy(reqwest::Proxy::custom(|url| {
@@ -90,6 +127,8 @@ pub fn http_direct() -> &'static reqwest::Client {
     DIRECT.get_or_init(|| {
         reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(same_origin_redirects())
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(1)
             .build()

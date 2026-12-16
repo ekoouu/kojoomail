@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './icons'
 import { api, errText } from './lib/api'
@@ -6,6 +6,7 @@ import { avatarColors, initials } from './lib/format'
 import { mdPreview } from './lib/md'
 import { useApp } from './store'
 import { L } from './lib/i18n'
+import { applyPane, clamp, resetPane, savePane, RESERVE, type Pane } from './lib/panes'
 
 export const isDark = () => document.documentElement.dataset.theme === 'dark'
 
@@ -205,4 +206,64 @@ export function TipText({ className, style, children }: { className?: string; st
 export const isTyping = (e: KeyboardEvent) => {
   const t = e.target as HTMLElement
   return t?.tagName === 'INPUT' || t?.tagName === 'TEXTAREA' || t?.isContentEditable
+}
+
+// 正在拖的那条分隔线（同一时间只有一次拖动）。收尾可以重复调：松手、取消、丢了指针捕获、分隔线被卸载（拖动中按 Ctrl+, 进设置）都走它
+let drag: { pane: Pane; end: () => void } | null = null
+
+/** 侧栏 / 邮件列表右边的分隔线：拖动调宽，双击恢复默认。宽度作用在它前一个兄弟元素上 */
+export function Splitter({ pane }: { pane: Pane }) {
+  useEffect(() => () => { if (drag?.pane === pane) drag.end() }, [pane])
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    const bar = e.currentTarget
+    const el = bar.previousElementSibling as HTMLElement | null
+    const box = bar.parentElement
+    if (!el || !box) return
+    e.preventDefault()
+    drag?.end()
+    const id = e.pointerId
+    const startX = e.clientX
+    const startW = el.getBoundingClientRect().width
+    // 此刻窗口里最多能给它多宽：存下的就是看得到的宽度，不会松手没变化、放大窗口才突然变宽
+    const room = box.getBoundingClientRect().width - RESERVE[pane]
+    let last: number | null = null
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== id) return
+      last = clamp(pane, startW + ev.clientX - startX, room)
+      applyPane(pane, last)
+    }
+    const stop = (ev: PointerEvent) => { if (ev.pointerId === id) end() }
+    const end = () => {
+      if (drag?.end !== end) return
+      drag = null
+      bar.removeEventListener('pointermove', move)
+      bar.removeEventListener('pointerup', stop)
+      bar.removeEventListener('pointercancel', stop)
+      bar.removeEventListener('lostpointercapture', stop)
+      document.documentElement.classList.remove('resizing')
+      try { if (bar.hasPointerCapture(id)) bar.releasePointerCapture(id) } catch { /* 已经放掉了 */ }
+      if (last != null) savePane(pane, last)
+    }
+    drag = { pane, end }
+    try { bar.setPointerCapture(id) } catch { /* 拿不到捕获也能拖，只是移出分隔线就停 */ }
+    document.documentElement.classList.add('resizing')
+    bar.addEventListener('pointermove', move)
+    bar.addEventListener('pointerup', stop)
+    bar.addEventListener('pointercancel', stop)
+    bar.addEventListener('lostpointercapture', stop)
+  }
+
+  return (
+    <div
+      className="split"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={pane === 'side' ? L('调整侧栏宽度', 'Resize sidebar') : L('调整邮件列表宽度', 'Resize email list')}
+      title={L('拖动调整宽度，双击恢复默认', 'Drag to resize, double-click to reset')}
+      onPointerDown={onPointerDown}
+      onDoubleClick={() => resetPane(pane)}
+    />
+  )
 }

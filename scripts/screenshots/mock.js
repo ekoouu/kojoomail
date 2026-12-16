@@ -110,7 +110,8 @@
     aiPending: false, todos: todos.filter((x) => x.msgId === m.id),
   })
 
-  const settings = { theme: 'light', fontSize: 13, density: 'standard', serifTitles: true, autostart: false, closeToTray: true, defaultAccount: 1, notify: 'important', remoteImages: 'ask', undoSendSecs: 5, notifyPreview: true, aiProvider: 'deepseek', aiBase: 'https://api.deepseek.com/v1', aiModel: 'deepseek-v4-flash', aiModelFine: '', aiModelBackup: '', aiAuto: true, aiTodos: true, aiScope: 'skip_bulk', aiDailyLimit: 200, language: EN ? 'en' : 'zh' }
+  const aiKeys = new Set(['default', 'demo2'])
+  const settings = { theme: 'light', fontSize: 13, density: 'standard', serifTitles: true, autostart: false, closeToTray: true, defaultAccount: 1, notify: 'important', remoteImages: 'ask', undoSendSecs: 5, notifyPreview: true, aiServices: [{ id: 'default', provider: 'deepseek', name: '', base: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash', modelFine: 'deepseek-v4-pro', modelBackup: '', enabled: true, keyOrigin: 'https://api.deepseek.com:443' }, { id: 'demo2', provider: 'qwen', name: '', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-flash', modelFine: 'qwen-plus', modelBackup: '', enabled: true, keyOrigin: 'https://dashscope.aliyuncs.com:443' }], aiAuto: true, aiTodos: true, aiScope: 'skip_bulk', aiDailyLimit: 200, language: EN ? 'en' : 'zh' }
   if (window.__DEMO_THEME__) settings.theme = window.__DEMO_THEME__
   const counts = { inboxUnread: 12, important: 5, todos: todos.length, later: 2, drafts: 1, bills: 2, followups: 3 }
   const status = accounts.map((a) => ({ accountId: a.id, state: 'idle', error: '', errorKind: '', lastOk: t(60e3), fails: 0, progressDone: 0, progressTotal: 0, log: [] }))
@@ -184,7 +185,12 @@
     }),
     digest_overview: () => ({ text: EN ? 'The two sales inquiries matter most today: Marco in Italy wants a quote for 2,000 bamboo cutlery sets by Nov 20 and samples first, and Sarah in Germany liked the samples and is ready to order 600 oak trays once you confirm December delivery. At work, Finance needs two hotel receipts by Friday and the product team is waiting for your packaging pick today. Your credit card statement of $1,186.40 is due Nov 25.' : '今天最要紧的是两个外贸询盘：意大利的 Marco 要 2000 套竹餐具报价，11 月 20 日截止，还要先寄样；德国的 Sarah 对样品满意，准备下 600 件橡木托盘，等你确认 12 月交期。公司那边，财务催你周五前补两张发票，产品部等你今天选定包装稿。信用卡 11 月 25 日到期，应还 ¥8,426.50。', at: t(10 * 60e3) }),
     ai_draft: () => full(msgs[0]).ai.reply,
-    has_ai_key: () => true,
+    // 设置页的模型服务：能加、能关、能排序，存下来的就记在这一页里
+    save_settings: ({ s }) => Object.assign(settings, s),
+    ai_status: () => settings.aiServices.map((x) => ({ id: x.id, hasKey: aiKeys.has(x.id), ready: x.enabled && !!x.base && !!x.model && aiKeys.has(x.id), cooling: false, coolUntil: null, last: x.id === 'default' ? { ok: true, at: Math.floor(Date.now() / 1000) - 180, msg: '', model: x.model } : null })),
+    set_ai_key: ({ id, key }) => { if (key) aiKeys.add(id); else aiKeys.delete(id); return true },
+    ai_test: () => ({ ms: 412, model: 'demo' }),
+    ai_models: () => [],
     'plugin:window|is_maximized': () => false,
     'plugin:event|listen': () => Math.floor(Math.random() * 1e6),
   }

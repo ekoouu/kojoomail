@@ -26,11 +26,15 @@ export type Status = {
   accountId: number; state: 'connecting' | 'syncing' | 'idle' | 'error' | 'offline' | ''; error: string; errorKind: '' | 'auth' | 'network' | 'store'
   lastOk: number; fails: number; progressDone: number; progressTotal: number; log: string[]
 }
+/** 一家模型服务（OpenAI 兼容接口）。密钥不在这里，在系统凭据库 */
+export type AiService = { id: string; provider: string; name: string; base: string; model: string; modelFine: string; modelBackup: string; enabled: boolean; /** 后端自己记的，界面传回去的不算数 */ keyOrigin: string }
+/** 设置页要的每家的情况：密钥在不在、现在能不能用、刚失败过没有（排在后面到什么时候）、这次运行里最近一次用下来怎么样 */
+export type AiServiceState = { id: string; hasKey: boolean; ready: boolean; cooling: boolean; coolUntil: number | null; last: { ok: boolean; at: number; msg: string; model: string } | null }
 export type Settings = {
   theme: 'system' | 'light' | 'dark'; fontSize: number; density: 'compact' | 'standard' | 'cozy'; serifTitles: boolean
   autostart: boolean; closeToTray: boolean; defaultAccount: number | null; notify: 'important' | 'all' | 'none'
   remoteImages: 'ask' | 'always'; undoSendSecs: number
-  notifyPreview: boolean; notifySound: boolean; aiProvider: string; aiBase: string; aiModel: string; aiModelFine: string; aiModelBackup: string; aiAuto: boolean; aiTodos: boolean; aiScope: 'skip_bulk' | 'all' | 'important'; aiDailyLimit: number
+  notifyPreview: boolean; notifySound: boolean; aiServices: AiService[]; aiAuto: boolean; aiTodos: boolean; aiScope: 'skip_bulk' | 'all' | 'important'; aiDailyLimit: number
   /** 自定义要求：追加到批注、起草回复、跟进邮件的提示词末尾 */
   aiCustom: string
   language: 'auto' | 'zh' | 'en'
@@ -54,7 +58,7 @@ export type InvoiceFile = { id: number; name: string; ext: string; size: number;
 export type InvoiceDetail = { sellerTax: string; buyerTax: string; files: InvoiceFile[]; extras: InvoiceFile[]; mails: { msgId: number; accountId: number; subject: string; from: string; date: number }[] }
 export type Counts = { inboxUnread: number; important: number; todos: number; later: number; drafts: number; bills: number; followups: number }
 export type CatCount = { cat: string; total: number; unread: number }
-export type Boot = { accounts: Account[]; folders: Folder[]; settings: Settings; status: Status[]; aiConfigured: boolean; aiUsedToday: number; counts: Counts; version: string; oauth: string[]; lang: 'zh' | 'en'; exePath?: string }
+export type Boot = { accounts: Account[]; folders: Folder[]; settings: Settings; status: Status[]; aiConfigured: boolean; aiUsedToday: number; counts: Counts; version: string; portable: boolean; dataDir: string; oauth: string[]; lang: 'zh' | 'en'; exePath?: string }
 export type MsgLite = {
   id: number; accountId: number; folderId: number; role: string; fromName: string; fromAddr: string; to: Addr[]; subject: string; snippet: string
   date: number; seen: boolean; flagged: boolean; answered: boolean; hasAtt: boolean; bulk: boolean
@@ -88,7 +92,7 @@ export type AccountIn = {
   imapHost: string; imapPort: number; smtpHost: string; smtpPort: number; smtpTls: boolean; saveSent: boolean
   oauthTicket?: string
 }
-export type DraftIn = { id?: number | null; accountId: number; to: Addr[]; cc: Addr[]; bcc: Addr[]; subject: string; body: string; html: string; replyMsg?: number | null; mode: string; attachments: string[]; /** 引用 / 转发的原邮件，草稿里和正文分开存 */ quote?: string; /** 1 带签名 / 2 这封不带 / 0 老草稿（签名还在正文里） */ sig?: number }
+export type DraftIn = { id?: number | null; accountId: number; to: Addr[]; cc: Addr[]; bcc: Addr[]; subject: string; body: string; html: string; replyMsg?: number | null; mode: string; attachments: string[]; /** 引用 / 转发的原邮件，草稿里和正文分开存 */ quote?: string; /** 1 带签名 / 2 这封不带 / 0 老草稿（签名还在正文里） */ sig?: number; /** 转发时原邮件的附件带不上了，用户确认不带也发 */ noOrigAtts?: boolean }
 export type RuleCond = { field: 'from' | 'to' | 'subject' | 'attachment'; op: 'contains' | 'not_contains' | 'equals' | 'has' | 'none'; value: string }
 export type RuleAction = { kind: 'move' | 'archive' | 'junk' | 'read' | 'unread' | 'flag' | 'unflag'; folder: string }
 export type Rule = { id: number; name: string; enabled: boolean; accountId: number | null; matchAll: boolean; conds: RuleCond[]; actions: RuleAction[]; stop: boolean }
@@ -137,6 +141,8 @@ export const api = {
   oauthLogin: (provider: string, hint?: string) => call<{ ticket: string; email: string }>('oauth_login', { provider, hint: hint ?? null }),
   oauthCancel: () => call<void>('oauth_cancel'),
   removeAccount: (id: number) => call<void>('remove_account', { id }),
+  /** 这个账号只存在本机、删账号会一起没掉的：草稿几封、没办的待办几条 */
+  accountLocalOnly: (id: number) => call<{ drafts: number; todos: number }>('account_local_only', { id }),
   retryAccount: (id: number) => call<void>('retry_account', { id }),
   accountOrder: (ids: number[]) => call<void>('account_order', { ids }),
   send: (d: DraftIn) => call<void>('send_mail', { d }),
@@ -148,7 +154,11 @@ export const api = {
   previewAttachment: (msgId: number, idx: number) => call<AttPreview>('preview_attachment', { msgId, idx }),
   saveAllAttachments: (msgId: number, dir: string, idxs: number[]) => call<number>('save_all_attachments', { msgId, dir, idxs }),
   openUrl: (url: string) => call<void>('open_url', { url }),
-  precheckSend: (d: DraftIn) => call<void>('precheck_send', { d }),
+  /** 点了发送、倒计时开始之前调：倒计时期间程序锁上了（打开时验证密码），这封照样发得出去 */
+  sendTicket: (d: DraftIn) => call<void>('send_ticket', { d }),
+  /** 撤销发送时收回那张许可 */
+  sendTicketCancel: (d: DraftIn) => call<void>('send_ticket_cancel', { d }),
+  precheckSend: (d: DraftIn) => call<{ fwdAttsMissing: boolean }>('precheck_send', { d }),
   openAttachment: (msgId: number, idx: number) => call<void>('open_attachment', { msgId, idx }),
   printHtml: (html: string) => call<void>('print_html', { html }),
   emptyFolder: (folderId: number) => call<number>('empty_folder', { folderId }),
@@ -184,10 +194,10 @@ export const api = {
   saveSettings: (s: Settings) => call<Settings>('save_settings', { s }),
   /** 当前界面语言（「跟随系统」由后端按系统语言定） */
   uiLang: () => call<'zh' | 'en'>('ui_lang'),
-  setAiKey: (key: string) => call<boolean>('set_ai_key', { key }),
-  hasAiKey: () => call<boolean>('has_ai_key'),
-  aiTest: () => call<{ ms: number; model: string }>('ai_test'),
-  aiModels: () => call<string[]>('ai_models'),
+  setAiKey: (id: string, key: string) => call<boolean>('set_ai_key', { id, key }),
+  aiStatus: () => call<AiServiceState[]>('ai_status'),
+  aiTest: (id: string) => call<{ ms: number; model: string }>('ai_test', { id }),
+  aiModels: (id: string) => call<string[]>('ai_models', { id }),
   exportDiagnostics: () => call<string>('export_diagnostics'),
   exportBackup: (path: string, password: string, includeSecrets: boolean) => call<BackupSummary>('export_backup', { path, password, includeSecrets }),
   peekBackup: (path: string, password: string) => call<BackupSummary>('peek_backup', { path, password }),
@@ -197,6 +207,12 @@ export const api = {
   installUpdate: () => call<boolean>('install_update'),
   statusList: () => call<Status[]>('status_list'),
   showMain: (boot = false) => call<void>('show_main', { boot }),
+  /** 「打开时验证密码」：开没开、现在锁没锁（theme 给锁定画面用，那时拿不到设置） */
+  lockStatus: () => call<{ enabled: boolean; locked: boolean; theme: string; dataDir: string }>('lock_status'),
+  lockUnlock: (password: string) => call<void>('lock_unlock', { password }),
+  /** 开启 / 改密码 / 关闭（password 为空 = 关闭；已经开着要给现在的密码）。返回改完之后开没开 */
+  lockSet: (current: string | null, password: string | null) => call<boolean>('lock_set', { current, password }),
+  lockNow: () => call<void>('lock_now'),
   quit: () => call<void>('quit'),
 }
 

@@ -317,6 +317,12 @@ function AiCard({ m }: { m: MsgFull }) {
   const menu = useMenu()
   const ai = m.ai
   useEffect(() => setBusy(false), [m.id, ai?.state, ai?.model, ai?.error])
+  // 这封分析完了（成或不成）就不再转圈。光看上面那几项有没有变不够：同一个模型重新生成成功、
+  // 或者重试后还是同样的报错，那几项都不变，会一直显示「正在读这封邮件」
+  useEffect(() => {
+    const u = on<{ msgId: number; state: string }>('ai-state', (p) => { if (p.msgId === m.id && p.state !== 'running') setBusy(false) })
+    return () => { u.then((f) => f()) }
+  }, [m.id])
 
   if (!s.aiConfigured && !ai) return null
   if (ai && ai.state === 3) return null // 本地规则判为通知/广告，不显示批注

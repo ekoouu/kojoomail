@@ -133,10 +133,47 @@ pub struct BackupInvoiceProject {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupSecrets {
+    /// 只有一家模型服务的老版本存的那一把；现在是 default 那一家的（照样写，老版本导入还认得）
     #[serde(default)]
     pub ai_key: Option<String>,
+    /// 每家模型服务的密钥：服务 id → 密钥
+    #[serde(default)]
+    pub ai_keys: HashMap<String, String>,
     #[serde(default)]
     pub accounts: HashMap<String, String>,
+}
+
+impl BackupSecrets {
+    fn any(&self) -> bool {
+        self.ai_key.as_deref().is_some_and(|k| !k.is_empty()) || self.ai_keys.values().any(|k| !k.is_empty()) || !self.accounts.is_empty()
+    }
+
+    /// 备份里每家模型服务的密钥（老备份的那一把算 default 的）
+    fn ai_by_id(&self) -> HashMap<String, String> {
+        let mut m: HashMap<String, String> = self.ai_keys.iter().map(|(k, v)| (k.clone(), v.trim().to_string())).filter(|(_, v)| !v.is_empty()).collect();
+        if let Some(k) = self.ai_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            m.entry(settings::AI_DEFAULT_ID.into()).or_insert_with(|| k.to_string());
+        }
+        m
+    }
+}
+
+/// 备份里的密钥要不要放回这台电脑上的这一家：id 对得上、接口（协议 + 主机 + 端口）也是同一个才放（密钥不能发给别的地址）
+fn ai_key_fits(cur: &[settings::AiService], bak: &[settings::AiService], id: &str) -> bool {
+    match (cur.iter().find(|x| x.id == id), bak.iter().find(|x| x.id == id)) {
+        (Some(c), Some(b)) => !c.origin().is_empty() && c.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// 设置换成备份里的那份时，每家「密钥是给哪个接口存的」怎么定：备份自己说的不算数（那是另一台电脑上的情况）。
+/// 这台电脑上原来就有这一家、接口没变、密钥也对得上的，照旧；其余一律清空——
+/// 凭据库里就算留着同名的旧密钥（重装前的、别家的）也不会被拿来用，等从备份放回密钥或用户重新填了才算有
+fn import_key_origins(old: &[settings::AiService], new: &mut [settings::AiService]) {
+    for n in new {
+        let kept = old.iter().any(|o| o.id == n.id && o.key_fits() && o.origin() == n.origin());
+        n.key_origin = if kept { n.origin() } else { String::new() };
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -185,7 +222,7 @@ pub struct ImportBackupOut {
 }
 
 /// 标准 RFC 2898 PBKDF2-HMAC-SHA256
-fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iter: u32, out: &mut [u8]) {
+pub(crate) fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iter: u32, out: &mut [u8]) {
     let mut block_idx = 1u32;
     for chunk in out.chunks_mut(32) {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC accepts any key length");
@@ -412,6 +449,13 @@ fn collect_payload(conn: &Connection, st_settings: Settings) -> Result<(BackupPa
     let default_account_email = st_settings.default_account.and_then(|id| id_to_email.get(&id).cloned());
     let mut clean_settings = st_settings;
     clean_settings.default_account = None;
+    // 给老版本看的那五项不进备份：老版本导入时只换地址、不换密钥，会带着它本机的旧密钥去问备份里的地址。
+    // 清空后老版本导入得到的是「没配 AI」，要用户自己重填；新版本导入用的是 ai_services，不受影响
+    clean_settings.ai_provider.clear();
+    clean_settings.ai_base.clear();
+    clean_settings.ai_model.clear();
+    clean_settings.ai_model_fine.clear();
+    clean_settings.ai_model_backup.clear();
     let payload = BackupPayload {
         exported_at: now(),
         app_version: env!("CARGO_PKG_VERSION").into(),
@@ -434,10 +478,7 @@ fn summarize(conn: &Connection, p: &BackupPayload) -> BackupSummary {
         })
         .unwrap_or_default();
     let existing_accounts = p.accounts.iter().filter(|a| existing.contains(&a.email.trim().to_lowercase())).count();
-    let has_secrets = p
-        .secrets
-        .as_ref()
-        .is_some_and(|s| s.ai_key.as_deref().is_some_and(|k| !k.is_empty()) || !s.accounts.is_empty());
+    let has_secrets = p.secrets.as_ref().is_some_and(BackupSecrets::any);
     BackupSummary {
         accounts: p.accounts.len(),
         existing_accounts,
@@ -490,11 +531,14 @@ fn apply_import(conn: &mut Connection, payload: &BackupPayload, apply_settings: 
         let ai_level = if a.ai_level == "classify" { "classify" } else { "full" };
         let history = if matches!(a.history, 0 | 60 | 180 | 365) { a.history } else { 60 };
         let focus = if serde_json::from_str::<Vec<String>>(&a.focus).is_ok() { a.focus.as_str() } else { "[\"待办\"]" };
+        // 编号不让库自己取：删掉的账号的编号不能再给恢复进来的账号用（系统里可能还留着旧账号的密码）
+        let new_id = crate::store::next_account_id(&tx)?;
         tx.execute(
-            "INSERT INTO accounts(email, display_name, label, color, provider, username, imap_host, imap_port, imap_tls,
+            "INSERT INTO accounts(id, email, display_name, label, color, provider, username, imap_host, imap_port, imap_tls,
                                   smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, sort, created, auth, focus, ai_level, history)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
+                new_id,
                 lower,
                 a.display_name,
                 a.label,
@@ -589,6 +633,19 @@ fn apply_import(conn: &mut Connection, payload: &BackupPayload, apply_settings: 
             s.ai_daily_limit = s.ai_daily_limit.clamp(0, 5000);
             s.undo_send_secs = s.undo_send_secs.min(30);
             s.ai_custom = s.ai_custom.trim().chars().take(500).collect();
+            settings::normalize_ai(&mut s);
+            let old_ai = tx
+                .query_row("SELECT value FROM settings WHERE key='app'", [], |r| r.get::<_, String>(0))
+                .ok()
+                .and_then(|v| serde_json::from_str::<Settings>(&v).ok())
+                .map(|mut o| {
+                    settings::normalize_ai(&mut o);
+                    o.ai_services
+                })
+                .unwrap_or_default();
+            import_key_origins(&old_ai, &mut s.ai_services);
+            // 老字段跟着再理一遍（default 那家的密钥对不上时不能抄过去）
+            settings::normalize_ai(&mut s);
             if !["auto", "zh", "en"].contains(&s.language.as_str()) {
                 s.language = "auto".into();
             }
@@ -629,6 +686,8 @@ pub async fn export_backup(ctx: State<'_, Arc<Ctx>>, path: String, password: Str
         return Err(crate::i18n::t("备份密码至少需要 6 个字符", "Backup password must be at least 6 characters").into());
     }
     let cur_settings = settings::load(&ctx);
+    // 只带密钥对得上现在地址的那几家
+    let ai_ids: Vec<String> = cur_settings.ai_services.iter().filter(|x| x.key_fits()).map(|x| x.id.clone()).collect();
     let (mut payload, acc_ids) = {
         let st = ctx.store.lock().unwrap();
         collect_payload(&st.conn, cur_settings).map_err(|e| e.to_string())?
@@ -637,15 +696,19 @@ pub async fn export_backup(ctx: State<'_, Arc<Ctx>>, path: String, password: Str
     let summary = tokio::task::spawn_blocking(move || -> Result<BackupSummary> {
         if include_secrets {
             let mut sec = BackupSecrets::default();
-            match secret::read(secret::AI_KEY) {
-                Ok(Some(k)) => {
-                    let k = secret::unwrap_ai_key(&k);
-                    if !k.is_empty() {
-                        sec.ai_key = Some(k);
+            for id in ai_ids {
+                match secret::read(&secret::ai_key_name(&id)) {
+                    Ok(Some(k)) => {
+                        let k = secret::unwrap_ai_key(&k);
+                        if !k.is_empty() {
+                            // 只按 id 记；老版本认的那一把（ai_key）不再写：老版本导入时不看地址，
+                            // 会把它补给本机随便哪一家没密钥的服务
+                            sec.ai_keys.insert(id, k);
+                        }
                     }
+                    Ok(None) => {}
+                    Err(e) => bail!(tr!("无法读取系统凭据库里的 AI 密钥，已中止导出：{e}", "Couldn't read the AI key from your credential store; export aborted: {e}")),
                 }
-                Ok(None) => {}
-                Err(e) => bail!(tr!("无法读取系统凭据库里的 AI 密钥，已中止导出：{e}", "Couldn't read the AI key from your credential store; export aborted: {e}")),
             }
             for (id, email) in acc_ids {
                 match secret::read(&secret::account_key(id)) {
@@ -658,10 +721,7 @@ pub async fn export_backup(ctx: State<'_, Arc<Ctx>>, path: String, password: Str
             }
             payload.secrets = Some(sec);
         }
-        let has_secrets = payload
-            .secrets
-            .as_ref()
-            .is_some_and(|s| s.ai_key.as_deref().is_some_and(|k| !k.is_empty()) || !s.accounts.is_empty());
+        let has_secrets = payload.secrets.as_ref().is_some_and(BackupSecrets::any);
         let sum = BackupSummary {
             accounts: payload.accounts.len(),
             existing_accounts: 0,
@@ -704,12 +764,31 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
         apply_import(&mut st.conn, &payload, apply_settings).map_err(|e| e.to_string())?
     };
 
+    // 设置换成备份里的了：先按新的服务列表清一遍密钥（没了的、换了主机的那几家），再往回放备份里的
+    if db_res.settings_applied {
+        *ctx.settings_cache.lock().unwrap() = None;
+        crate::ai::services_changed(&old_settings.ai_services, &settings::load(&ctx).ai_services);
+    }
+    let cur_ai = settings::load(&ctx).ai_services;
+    let bak_ai = payload
+        .settings
+        .clone()
+        .map(|mut s| {
+            settings::normalize_ai(&mut s);
+            s.ai_services
+        })
+        .unwrap_or_default();
+    let overwrite_ai = db_res.settings_applied;
+
     let added_for_sec = db_res.added_accounts.clone();
     let secrets_opt = payload.secrets;
-    let (secrets_restored, secret_warnings) = tokio::task::spawn_blocking(move || {
+    let (secrets_restored, secret_warnings, ai_restored) = tokio::task::spawn_blocking(move || {
         let mut ok = 0usize;
         let mut warn = 0usize;
+        // 放回了密钥的那几家：(id, 这把密钥是给哪个接口的)
+        let mut ai_restored: Vec<(String, String)> = vec![];
         if let Some(sec) = secrets_opt {
+            let ai_keys = sec.ai_by_id();
             let acc_map: HashMap<String, String> = sec
                 .accounts
                 .into_iter()
@@ -726,12 +805,18 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
                     }
                 }
             }
-            if let Some(ai_k) = sec.ai_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-                // 未勾选覆盖设置时，必须用 secret::read 区分「确实没有」和「这次没读到」（macOS 钥匙串约定）
-                let need = if apply_settings {
+            for (id, ai_k) in ai_keys {
+                if !ai_key_fits(&cur_ai, &bak_ai, &id) {
+                    continue;
+                }
+                let Some(cur) = cur_ai.iter().find(|x| x.id == id) else { continue };
+                let name = secret::ai_key_name(&id);
+                // 没用备份里的设置时，只补这台电脑上没有的（这一家已经有对得上的密钥就不动）；
+                // 必须用 secret::read 区分「确实没有」和「这次没读到」（macOS 钥匙串约定）
+                let need = if overwrite_ai || !cur.key_fits() {
                     true
                 } else {
-                    match secret::read(secret::AI_KEY) {
+                    match secret::read(&name) {
                         Ok(None) => true,
                         Ok(Some(v)) => v.trim().is_empty(),
                         Err(_) => {
@@ -741,17 +826,41 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
                     }
                 };
                 if need {
-                    match secret::set(secret::AI_KEY, ai_k) {
-                        Ok(()) => ok += 1,
+                    match secret::set(&name, &ai_k) {
+                        Ok(()) => {
+                            crate::ai::health_forget(&id);
+                            ai_restored.push((id.clone(), cur.origin()));
+                            ok += 1
+                        }
                         Err(_) => warn += 1,
                     }
                 }
             }
         }
-        (ok, warn)
+        (ok, warn, ai_restored)
     })
     .await
     .map_err(|e| e.to_string())?;
+    // 放回了密钥的那几家：记下密钥是给哪个接口的（这之间地址又变了的不记，那把密钥就不会被用）
+    if !ai_restored.is_empty() {
+        let _w = settings::write_lock();
+        *ctx.settings_cache.lock().unwrap() = None;
+        let mut s = settings::load(&ctx);
+        for (id, origin) in &ai_restored {
+            if let Some(x) = s.ai_services.iter_mut().find(|x| &x.id == id && &x.origin() == origin) {
+                x.key_origin = origin.clone();
+            }
+        }
+        if let Err(err) = settings::save(&ctx, &s) {
+            crate::applog::warn(&format!("导入备份后记录 AI 密钥归属失败：{err}"));
+        }
+    }
+    // 密钥放回去了、归属却没记上的那几家其实还用不了：不算恢复成功，算一条要留意的
+    let unusable = {
+        let now_ai = settings::load(&ctx).ai_services;
+        ai_restored.iter().filter(|(id, _)| !now_ai.iter().any(|x| &x.id == id && x.key_fits())).count()
+    };
+    let (secrets_restored, secret_warnings) = (secrets_restored.saturating_sub(unusable), secret_warnings + unusable);
 
     if db_res.settings_applied {
         *ctx.settings_cache.lock().unwrap() = None;
@@ -782,7 +891,7 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
                 items.set_texts();
             }
         }
-        if old_settings.autostart != loaded.autostart {
+        if old_settings.autostart != loaded.autostart && crate::portable::dir().is_none() {
             use tauri_plugin_autostart::ManagerExt;
             let al = app.autolaunch();
             let r = if loaded.autostart { al.enable() } else { al.disable() };
@@ -933,8 +1042,61 @@ mod tests {
                     date_to: String::new(),
                 },
             ],
-            secrets: Some(BackupSecrets { ai_key: Some("sk-test".into()), accounts: acc_sec }),
+            secrets: Some(BackupSecrets { ai_key: Some("sk-test".into()), ai_keys: HashMap::new(), accounts: acc_sec }),
         }
+    }
+
+    #[test]
+    fn ai_keys_go_back_only_to_the_same_service_on_the_same_host() {
+        let svc = |id: &str, base: &str| settings::AiService { id: id.into(), base: base.into(), key_origin: settings::origin_of(base), ..Default::default() };
+        // 老备份：只有一把，算 default 那一家的；新备份里两处都有时以按 id 记的为准
+        let old = BackupSecrets { ai_key: Some(" sk-old ".into()), ..Default::default() };
+        assert_eq!(old.ai_by_id(), HashMap::from([("default".to_string(), "sk-old".to_string())]));
+        let new = BackupSecrets { ai_key: Some("sk-legacy".into()), ai_keys: HashMap::from([("default".into(), "sk-a".into()), ("x1".into(), "sk-b".into()), ("empty".into(), " ".into())]), ..Default::default() };
+        assert_eq!(new.ai_by_id(), HashMap::from([("default".to_string(), "sk-a".to_string()), ("x1".to_string(), "sk-b".to_string())]));
+        assert!(old.any() && new.any() && !BackupSecrets::default().any());
+
+        let bak = [svc("default", "https://api.a.example/v1"), svc("x1", "https://b.example/v1")];
+        // 同一家、同一个主机（路径不同也算）
+        assert!(ai_key_fits(&[svc("default", "https://API.a.example/other")], &bak, "default"));
+        // 这台电脑上这个 id 指向别的地址：不放
+        assert!(!ai_key_fits(&[svc("default", "https://evil.example/v1")], &bak, "default"));
+        // 同一个主机、换了端口或协议：是另一个接口，不放
+        assert!(!ai_key_fits(&[svc("default", "https://api.a.example:8443/v1")], &bak, "default"));
+        assert!(!ai_key_fits(&[svc("default", "http://api.a.example/v1")], &bak, "default"));
+        // 这台电脑上没有这一家 / 备份的设置里没有这一家 / 地址没填
+        assert!(!ai_key_fits(&[svc("default", "https://api.a.example/v1")], &bak, "x1"));
+        assert!(!ai_key_fits(&[svc("zz", "https://b.example/v1")], &bak, "zz"));
+        assert!(!ai_key_fits(&[svc("default", "")], &[svc("default", "")], "default"));
+    }
+
+    #[test]
+    fn imported_settings_never_adopt_a_key_left_on_this_computer() {
+        let svc = |id: &str, base: &str| settings::AiService { id: id.into(), base: base.into(), key_origin: settings::origin_of(base), ..Default::default() };
+        // 重装后这台电脑上一家都没有（凭据库里可能还留着以前 default 的密钥）；导入的设置里 default 指向另一家：不认那把密钥
+        let mut new = vec![svc("default", "https://b.example/v1")];
+        import_key_origins(&[], &mut new);
+        assert!(new[0].key_origin.is_empty() && !new[0].key_fits());
+        // 这台电脑上 default 是 A（有密钥），导入的 default 是 B：不认；x1 两边是同一个接口、原来就有密钥：照旧
+        let old = [svc("default", "https://a.example/v1"), svc("x1", "https://c.example/v1")];
+        let mut new = vec![svc("default", "https://b.example/v1"), svc("x1", "https://C.example/other"), svc("y2", "https://d.example/v1")];
+        import_key_origins(&old, &mut new);
+        assert!(!new[0].key_fits() && new[1].key_fits() && !new[2].key_fits());
+        // 这台电脑上那家本来就没有对得上的密钥：导入后也没有
+        let mut stale = svc("x1", "https://c.example/v1");
+        stale.key_origin = String::new();
+        let mut new = vec![svc("x1", "https://c.example/v1")];
+        import_key_origins(&[stale], &mut new);
+        assert!(!new[0].key_fits());
+    }
+
+    #[test]
+    fn old_backup_settings_become_one_service_on_import() {
+        // 老版本导出的备份：设置里只有老字段
+        let mut s: Settings = serde_json::from_str(r#"{"aiBase":"https://api.deepseek.com/v1","aiModel":"deepseek-chat"}"#).unwrap();
+        settings::normalize_ai(&mut s);
+        assert_eq!(s.ai_services.len(), 1);
+        assert!(ai_key_fits(&s.ai_services, &s.ai_services, settings::AI_DEFAULT_ID));
     }
 
     #[test]

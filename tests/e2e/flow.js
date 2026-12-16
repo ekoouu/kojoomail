@@ -102,7 +102,10 @@ async function main() {
     await step('设置 AI 密钥', async () => {
       await page.click('[aria-label="设置"]')
       await page.click('.set-nav .nav:has-text("AI 与模型")')
-      await page.fill('#ai-key', process.env.KJM_AI_KEY)
+      // 加一家模型服务 → 选服务商 → 填密钥。点「保存」后的确认框是系统弹窗，脚本点不了，要人点一下「确定」
+      await page.click('.set-main .btn:has-text("添加模型服务")')
+      await page.selectOption('.set-main select[id^="ai-pv-"]', process.env.KJM_AI_PROVIDER || 'deepseek')
+      await page.fill('.set-main input[id^="ai-key-"]', process.env.KJM_AI_KEY)
       await page.click('.set-main .btn:has-text("保存")')
       await page.locator('.set-main').getByText(/已连接 ·|失败：/).waitFor({ timeout: 30000 })
       await shot('06-settings-ai')

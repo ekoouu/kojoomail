@@ -1,11 +1,11 @@
 // 界面语言要最先确定：别的模块里有按语言生成的常量
 import './lib/i18n'
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import ReactDOM from 'react-dom/client'
 import './styles.css'
-import { api, on, type Status } from './lib/api'
-import { curRow, useApp } from './store'
-import { Loader, Toasts, isTyping } from './ui'
+import { api, on, type Status, type DraftIn, type MsgFull } from './lib/api'
+import { curRow, useApp, composeSaver } from './store'
+import { Loader, Splitter, Toasts, isTyping } from './ui'
 import { IS_MAC } from './lib/platform'
 import TitleBar from './views/TitleBar'
 import Sidebar from './views/Sidebar'
@@ -20,6 +20,7 @@ import Welcome from './views/Welcome'
 import { AddAccount, RepairAccount } from './views/AccountSheets'
 import { GuideSheet } from './views/Guide'
 import UpdateCard from './views/UpdateCard'
+import { LockScreen } from './views/Lock'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { L } from './lib/i18n'
 
@@ -163,8 +164,8 @@ function App() {
       <div className="body">
         {s.accounts.length === 0 && s.page !== 'settings' ? <Welcome /> : (
           <>
-            {s.page !== 'settings' && <Sidebar />}
-            {s.page === 'mail' && <div className="panel"><MailList /><Reader /></div>}
+            {s.page !== 'settings' && <><Sidebar /><Splitter pane="side" /></>}
+            {s.page === 'mail' && <div className="panel"><MailList /><Splitter pane="list" /><Reader /></div>}
             {s.page === 'todo' && <div className="panel"><TodoPage /></div>}
             {s.page === 'invoices' && <div className="panel"><InvoicesPage /></div>}
             {s.page === 'digest' && <div className="panel"><DigestPage /></div>}
@@ -188,4 +189,64 @@ const isEditable = (t: EventTarget | null) => {
   return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>)
+type Held = { draft: DraftIn; draftId: number | null; base: MsgFull | null }
+
+/** 最外层：先问后台锁没锁（「打开时验证密码」）。锁着只画输密码的画面，主界面整个不挂载——
+ *  不是盖一层：邮件内容不在页面里，后台这时也拒掉除解锁以外的请求。解锁后主界面重新挂载、重新取数据 */
+function Root() {
+  const [lock, setLock] = useState<{ locked: boolean; theme: string; dataDir: string; boot: boolean } | null>(null)
+  const locked = useRef(false)
+  // 锁上那一刻写到一半的邮件：留一份在内存里，解锁后原样打开（不指望那一刻的存草稿一定成功）
+  const held = useRef<Held | null>(null)
+  // 锁着的时候后台发来、主界面不在所以没人接的：解锁后补上
+  const missed = useRef<{ update?: { version: string; notes: string }; open?: number; compose?: boolean }>({})
+  useEffect(() => {
+    api.lockStatus()
+      .then((x) => { locked.current = x.locked; setLock({ locked: x.locked, theme: x.theme, dataDir: x.dataDir, boot: true }) })
+      .catch(() => setLock({ locked: false, theme: 'system', dataDir: '', boot: true }))
+    const subs = [
+      // 窗口刚关到托盘、后台准备锁：趁还没锁把写到一半的邮件存成草稿，存完告诉后台可以锁了（它最多等 3 秒）
+      on('app-lock-request', () => {
+        const save = composeSaver.fn
+        ;(save ? save(true).catch(() => {}) : Promise.resolve()).finally(() => api.lockNow().catch(() => {}))
+      }),
+      // 锁上了：马上收起主界面，不等任何东西
+      on('app-lock', () => {
+        const s = useApp.getState()
+        if (!locked.current) held.current = composeSaver.snap?.() ?? null
+        locked.current = true
+        const theme = s.settings?.theme ?? 'system'
+        s.set({ compose: null, composeMin: false, movePick: null, addAccount: false, repairAccount: null, guide: false, open: null, selected: null })
+        setLock((l) => ({ locked: true, theme, dataDir: l?.dataDir ?? '', boot: false }))
+      }),
+      on<{ version: string; notes: string }>('update-available', (u) => { if (locked.current) missed.current.update = u }),
+      on<number>('open-mail', (id) => { if (locked.current) missed.current.open = id }),
+      on('tray-compose', () => { if (locked.current) missed.current.compose = true }),
+    ]
+    return () => { subs.forEach((p) => p.then((f) => f())) }
+  }, [])
+  const unlocked = () => {
+    locked.current = false
+    setLock((l) => l && { ...l, locked: false })
+    const replay = () => {
+      const s = useApp.getState()
+      const m = missed.current
+      const h = held.current
+      missed.current = {}
+      held.current = null
+      if (m.update) s.offerUpdate(m.update.version, m.update.notes)
+      // 原邮件一起带回去：转发时「会带上原邮件的几个附件」那句提示靠它；dirty = 这份内容可能还没存进草稿，打开就存
+      if (h) s.openCompose('draft', h.base, { draftId: h.draftId ?? undefined, draft: { ...h.draft, id: h.draftId }, dirty: true })
+      else if (m.compose && s.accounts.length) s.openCompose('new')
+      if (m.open != null && s.accounts.length) s.openMsg(m.open, { kind: 'all' })
+    }
+    // 主界面的数据取回来之后再补（启动时就锁着的话，这时账号还没读出来）
+    if (useApp.getState().ready) setTimeout(replay, 0)
+    else { const un = useApp.subscribe((s) => { if (s.ready) { un(); setTimeout(replay, 0) } }) }
+  }
+  if (!lock) return <div className="app" />
+  if (lock.locked) return <LockScreen theme={lock.theme} dataDir={lock.dataDir} boot={lock.boot} onUnlocked={unlocked} />
+  return <App />
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><Root /></React.StrictMode>)

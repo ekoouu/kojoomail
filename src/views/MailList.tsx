@@ -83,12 +83,19 @@ export function mailMenu(m: MsgLite, ids: number[]): MenuItem[] {
   const open = async (mode: 'reply' | 'replyAll' | 'forward') => {
     try { s.openCompose(mode, await api.get(m.id)) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
   }
+  const editAsNew = async () => {
+    try {
+      const f = await api.get(m.id)
+      s.openCompose('draft', null, { draft: { accountId: f.accountId, to: f.to, cc: f.cc, bcc: [], subject: f.subject, body: f.text, html: '', replyMsg: null, mode: 'new', attachments: [], quote: '', sig: 2 }, attNote: f.atts.filter((a) => !a.inline).length })
+    } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+  }
   const items: MenuItem[] = []
   if (ids.length === 1) {
     items.push(
       { label: L('回复', 'Reply'), icon: 'reply', key: 'R', run: () => open('reply') },
       { label: L('全部回复', 'Reply all'), icon: 'replyAll', key: 'A', run: () => open('replyAll') },
       { label: L('转发', 'Forward'), icon: 'forward', key: 'F', run: () => open('forward') },
+      ...(m.role === 'sent' ? [{ label: L('重新编辑', 'Edit as new'), icon: 'compose', run: editAsNew } as MenuItem] : []),
       'sep',
     )
   }

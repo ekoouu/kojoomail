@@ -3,7 +3,7 @@ import { ask } from '../lib/ask'
 import { open as pickFiles } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { Icon } from '../icons'
-import { useApp, pendingSends, composeSaver } from '../store'
+import { useApp, pendingSends, sendingDrafts, composeSaver } from '../store'
 import { api, errText, type Addr, type DraftIn } from '../lib/api'
 import { parseAddrs, validEmail, fullTime } from '../lib/format'
 import { mailHtml, previewHtml, quoteText, textWithSig } from '../lib/md'
@@ -25,6 +25,9 @@ export default function Compose() {
     let to: Addr[] = [], cc: Addr[] = [], subject = '', quote = ''
     if (base && (c.mode === 'reply' || c.mode === 'replyAll')) {
       to = [base.replyTo ? { name: '', email: base.replyTo } : { name: base.fromName, email: base.fromAddr }]
+      // 回复的是自己发出去的信（在「已发送」里点回复，多半是想接着跟对方说）：收件人是当时的收件人，不是自己
+      const others = base.to.filter((a) => !self.has(a.email.toLowerCase()))
+      if (self.has((base.fromAddr || '').toLowerCase()) && others.length) to = others
       if (c.mode === 'replyAll') {
         const seen = new Set(to.map((a) => a.email.toLowerCase()))
         cc = [...base.to, ...base.cc].filter((a) => { const k = a.email.toLowerCase(); if (self.has(k) || seen.has(k)) return false; seen.add(k); return true })
@@ -109,6 +112,13 @@ export default function Compose() {
     attachments: files,
   })
   const touch = () => { dirtyVer.current++ }
+  /** 右键把某个地址移到另一栏：原栏去掉，目标栏已有同一地址就不再加 */
+  const moveRc = (from: Field, to: Field, a: Addr) => {
+    const same = (x: Addr) => x.email.toLowerCase() === a.email.toLowerCase()
+    setRc((r) => ({ ...r, [from]: r[from].filter((x) => !same(x)), [to]: r[to].some(same) ? r[to] : [...r[to], a] }))
+    setShowCc(true)
+    touch()
+  }
 
   const saveNow = (silent = true): Promise<void> => {
     const run = async () => {
@@ -167,9 +177,16 @@ export default function Compose() {
 
   useEffect(() => { setTimeout(() => (rc.to.length ? bodyRef.current : document.getElementById('c-to'))?.focus(), 50) }, [])
 
+  const snapRef = useRef(() => ({ draft: draft(), draftId: draftIdRef.current, base }))
+  snapRef.current = () => ({ draft: draft(), draftId: draftIdRef.current, base })
+  useEffect(() => {
+    // 锁定时留在内存里的那份：还没存进草稿，一打开就存一次
+    if (c.dirty) { touch(); saveRef.current(true).catch(() => {}) }
+  }, [])
   useEffect(() => {
     composeSaver.fn = async (silent = false) => { await saveRef.current(silent); useApp.getState().refreshMeta() }
-    return () => { composeSaver.fn = null }
+    composeSaver.snap = () => snapRef.current()
+    return () => { composeSaver.fn = null; composeSaver.snap = null }
   }, [])
 
   // 不论点最小化按钮还是点击系统通知自动最小化，都清掉拖放遮罩并静默存草稿
@@ -242,6 +259,8 @@ export default function Compose() {
     try { await doSend() } finally { sending.current = false }
   }
   const doSend = async () => {
+    // 更新包正在下载 / 安装：装完会自动重启，这时点发送可能发到一半程序就关了
+    if (s.update && (s.update.phase === 'downloading' || s.update.phase === 'installing')) { s.toast(L('正在更新，装完会自动重启。请等更新完成后再发送（内容已自动存成草稿）', 'An update is being installed and the app will restart. Send after it finishes (your draft is saved)'), { kind: 'err', ttl: 7000 }); return }
     const toList = mergePending(rc.to, rcInput.to)
     const ccList = mergePending(rc.cc, rcInput.cc)
     const bccList = mergePending(rc.bcc, rcInput.bcc)
@@ -256,17 +275,29 @@ export default function Compose() {
     const d = draft()
     // 真正发出去的：纯文字版和排版好的 HTML 都是 正文 + 签名 + 引用的原邮件
     const out: DraftIn = { ...d, body: withSig + initial.quote, html: mailHtml(body, sig, initial.quote) }
-    try { await api.precheckSend(out) } catch (e) { s.toast(errText(e), { kind: 'err', ttl: 8000 }); return }
+    let pre
+    try { pre = await api.precheckSend(out) } catch (e) { s.toast(errText(e), { kind: 'err', ttl: 8000 }); return }
+    if (pre?.fwdAttsMissing) {
+      if (!await ask(L('原邮件已经不在这台电脑上了（可能被删除或移走了），它的附件这次带不上。\n不带原邮件的附件，仍然发送吗？', "The original email is no longer on this computer (it may have been deleted or moved), so its attachments can't be included.\nSend without them?"))) return
+      out.noOrigAtts = true
+    }
     // 先存草稿：发送失败或撤销时内容不会丢
     try { d.id = await api.saveDraft(d); draftIdRef.current = d.id } catch { /* */ }
     out.id = d.id
+    // 倒计时那几秒里窗口被关到托盘、程序锁上了（打开时验证密码），这一封照样要发得出去：先给它记一张许可
+    await api.sendTicket(out).catch(() => {})
+    const did = d.id ?? 0
+    if (did) sendingDrafts.add(did)
     s.set({ compose: null, composeMin: false })
     const secs = s.settings?.undoSendSecs ?? 5
     let cancelled = false
+    // 倒计时走完、已经交给服务器之后再点「撤销」不算数：以前最后那个按钮比计时多留 0.1 秒，点到了界面把草稿重新打开，信其实照发
+    let committed = false
     let left = secs
     let lastToast = 0
     const reopen = () => s.openCompose('draft', null, { draftId: d.id, draft: d })
-    const show = () => { if (lastToast) s.drop(lastToast); lastToast = s.toast(L(`正在发送… `, `Sending… `), { action: { label: L(`撤销 ${left}`, `Undo ${left}`), run: () => { cancelled = true; reopen() } }, ttl: 1100 }) }
+    const undo = () => { if (committed) return; cancelled = true; if (did) sendingDrafts.delete(did); api.sendTicketCancel(out).catch(() => {}); reopen() }
+    const show = () => { if (lastToast) s.drop(lastToast); lastToast = s.toast(L(`正在发送… `, `Sending… `), { action: { label: L(`撤销 ${left}`, `Undo ${left}`), run: undo }, ttl: 1100 }) }
     if (secs > 0) {
       // 倒计时期间不能重新加载界面（换语言），否则信就停在草稿里发不出去
       pendingSends.n++
@@ -282,6 +313,8 @@ export default function Compose() {
         if (cancelled) return
       } finally { pendingSends.n-- }
     }
+    committed = true
+    if (lastToast) s.drop(lastToast)
     pendingSends.n++
     try {
       await api.send(out)
@@ -289,18 +322,23 @@ export default function Compose() {
       s.refreshMeta()
     } catch (e) {
       s.toast(L(`发送失败，已存回草稿：${errText(e)}`, `Couldn't send. Saved back to drafts: ${errText(e)}`), { kind: 'err', ttl: 8000, action: { label: L('打开', 'Open'), run: reopen } })
-    } finally { pendingSends.n-- }
+    } finally { pendingSends.n--; if (did) sendingDrafts.delete(did) }
   }
 
   const rewrite = async (op: string, arg = '') => {
     if (!body.trim()) { s.toast(L('先写点内容', 'Write something first')); return }
     setAiBusy(op)
-    try { const t = await api.aiRewrite(body, op, arg, accountId); setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
+    try { const t = await api.aiRewrite(body, op, arg, accountId); if (await keepTyped(body)) return; setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
+  }
+  // 等 AI 的工夫（换模型、换服务时可能要等一两分钟）用户又接着写了：先问，别悄悄拿 AI 按旧内容写的结果盖掉刚写的
+  const keepTyped = async (sent: string) => {
+    const now = bodyRef.current?.value ?? sent
+    return now !== sent && !await ask(L('等 AI 的时候你又改了正文。用 AI 的结果替换现在的正文吗？\n（AI 是按你点的时候的内容写的，替换后刚才改的就没有了）', 'You edited the message while AI was working. Replace the current text with the AI result?\n(AI worked from the text as it was when you clicked; your later edits would be lost.)'))
   }
   const aiDraft = async () => {
     if (!base) return
     setAiBusy('draft')
-    try { const t = await api.aiDraft(base.id, tone, base.ai?.replyLang || 'auto', body.trim() ? `参考我已经写的内容：${body.slice(0, 500)}` : '', accountId); setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
+    try { const t = await api.aiDraft(base.id, tone, base.ai?.replyLang || 'auto', body.trim() ? `参考我已经写的内容：${body.slice(0, 500)}` : '', accountId); if (await keepTyped(body)) return; setBody(t); touch() } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setAiBusy('') }
   }
 
   useEffect(() => {
@@ -366,9 +404,12 @@ export default function Compose() {
               {s.accounts.map((a) => <option key={a.id} value={a.id}>{(a.label ? `${a.label} · ` : '') + a.email}</option>)}
             </select>
           </div>
-          <Recipients id="c-to" label={L('收件人', 'To')} list={rc.to} onChange={(v) => { setRc({ ...rc, to: v }); touch() }} query={rcInput.to} onQueryChange={(v) => { setRcInput((x) => ({ ...x, to: v })); touch() }} extra={!showCc && <button className="btn link sm" onClick={() => setShowCc(true)}>{L('抄送 · 密送', 'Cc · Bcc')}</button>} />
-          {showCc && <Recipients label={L('抄送', 'Cc')} list={rc.cc} onChange={(v) => { setRc({ ...rc, cc: v }); touch() }} query={rcInput.cc} onQueryChange={(v) => { setRcInput((x) => ({ ...x, cc: v })); touch() }} />}
-          {showCc && <Recipients label={L('密送', 'Bcc')} list={rc.bcc} onChange={(v) => { setRc({ ...rc, bcc: v }); touch() }} query={rcInput.bcc} onQueryChange={(v) => { setRcInput((x) => ({ ...x, bcc: v })); touch() }} />}
+          <Recipients id="c-to" label={L('收件人', 'To')} list={rc.to} onChange={(v) => { setRc({ ...rc, to: v }); touch() }} query={rcInput.to} onQueryChange={(v) => { setRcInput((x) => ({ ...x, to: v })); touch() }} extra={!showCc && <button className="btn link sm" onClick={() => setShowCc(true)}>{L('抄送 · 密送', 'Cc · Bcc')}</button>}
+            moveTo={[{ label: L('移到抄送', 'Move to Cc'), run: (a) => moveRc('to', 'cc', a) }, { label: L('移到密送', 'Move to Bcc'), run: (a) => moveRc('to', 'bcc', a) }]} />
+          {showCc && <Recipients label={L('抄送', 'Cc')} list={rc.cc} onChange={(v) => { setRc({ ...rc, cc: v }); touch() }} query={rcInput.cc} onQueryChange={(v) => { setRcInput((x) => ({ ...x, cc: v })); touch() }}
+            moveTo={[{ label: L('移到收件人', 'Move to To'), run: (a) => moveRc('cc', 'to', a) }, { label: L('移到密送', 'Move to Bcc'), run: (a) => moveRc('cc', 'bcc', a) }]} />}
+          {showCc && <Recipients label={L('密送', 'Bcc')} list={rc.bcc} onChange={(v) => { setRc({ ...rc, bcc: v }); touch() }} query={rcInput.bcc} onQueryChange={(v) => { setRcInput((x) => ({ ...x, bcc: v })); touch() }}
+            moveTo={[{ label: L('移到收件人', 'Move to To'), run: (a) => moveRc('bcc', 'to', a) }, { label: L('移到抄送', 'Move to Cc'), run: (a) => moveRc('bcc', 'cc', a) }]} />}
           <div className="c-field"><span className="k">{L('主题', 'Subject')}</span><input value={subject} onChange={(e) => { setSubject(e.target.value); touch() }} aria-label={L('主题', 'Subject')} style={{ fontWeight: 500 }} /></div>
           <div className="row" style={{ padding: '10px 24px 0', gap: 10 }}>
             <Seg small value={mode} onChange={setMode} options={[['edit', L('编辑', 'Edit')], ['preview', L('预览', 'Preview')]]} />
@@ -417,7 +458,9 @@ export default function Compose() {
                 </span>
               )
             })}
-            {base && c.mode === 'forward' && base.atts.length > 0 && <span style={{ fontSize: 12, color: 'var(--sec)' }}>{L(`会带上原邮件的 ${base.atts.length} 个附件`, `Includes ${base.atts.length} ${base.atts.length === 1 ? 'attachment' : 'attachments'} from the original`)}</span>}
+            {!base && initial.mode === 'forward' && initial.replyMsg != null && <span style={{ fontSize: 12, color: 'var(--sec)' }}>{L('这是一封转发：原邮件如果有附件，发送时会一起带上', 'This is a forward: attachments from the original email, if any, are included when you send')}</span>}
+            {base && initial.mode === 'forward' && base.atts.length > 0 && <span style={{ fontSize: 12, color: 'var(--sec)' }}>{L(`会带上原邮件的 ${base.atts.length} 个附件`, `Includes ${base.atts.length} ${base.atts.length === 1 ? 'attachment' : 'attachments'} from the original`)}</span>}
+            {!!c.attNote && <span style={{ fontSize: 12, color: 'var(--sec)' }}>{L('原邮件的附件没有带过来，需要的话请重新添加', "Attachments from the original aren't included. Add them again if needed")}</span>}
             <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--ter)' }}>
               {savedAt ? L(`草稿已保存 ${new Date(savedAt).toTimeString().slice(0, 5)}　·　`, `Draft saved ${new Date(savedAt).toTimeString().slice(0, 5)}  ·  `) : ''}<span className="mono">{keyText('Ctrl ↵')}</span> {L('发送', 'to send')}
             </span>
@@ -477,23 +520,40 @@ export default function Compose() {
 /** 翻译目标语言：传给 AI 的是中文名，菜单按界面语言显示 */
 const TRANSLATE_TO: [string, string][] = [['英文', 'English'], ['中文', 'Chinese'], ['意大利语', 'Italian'], ['德语', 'German'], ['法语', 'French'], ['西班牙语', 'Spanish'], ['日语', 'Japanese'], ['韩语', 'Korean'], ['俄语', 'Russian'], ['阿拉伯语', 'Arabic']]
 
-function Recipients({ id, label, list, onChange, query, onQueryChange, extra }: { id?: string; label: string; list: Addr[]; onChange: (v: Addr[]) => void; query: string; onQueryChange: (v: string) => void; extra?: React.ReactNode }) {
+function Recipients({ id, label, list, onChange, query, onQueryChange, extra, moveTo }: { id?: string; label: string; list: Addr[]; onChange: (v: Addr[]) => void; query: string; onQueryChange: (v: string) => void; extra?: React.ReactNode; moveTo?: { label: string; run: (a: Addr) => void }[] }) {
+  // 右键地址移到别的栏（页面里的拖放在 Windows 上不触发，见 CLAUDE.md）
+  const menu = useMenu()
+  const movable = !!moveTo && moveTo.length > 0
   const q = query
   const setQ = onQueryChange
   const [sug, setSug] = useState<Addr[]>([])
+  // 这批建议是按哪次输入查出来的。建议晚 0.12 秒才到：这期间按回车 / Tab，下拉里还是上一次输入的建议，不能拿来用
+  const [sugFor, setSugFor] = useState('')
   const [hi, setHi] = useState(0)
+  // 用没用方向键挑过：没挑过、又已经打完一个完整地址，就认用户打的，不拿排第一的建议顶掉（打 ann@a.co 不能变成 ann@a.com）
+  const nav = useRef(false)
   useEffect(() => {
+    nav.current = false
     if (!q.trim()) { setSug([]); return }
-    const t = setTimeout(() => api.contacts(q).then((r) => { setSug(r.filter((a) => !list.some((x) => x.email.toLowerCase() === a.email.toLowerCase()))); setHi(0) }).catch(() => {}), 120)
-    return () => clearTimeout(t)
+    let live = true
+    const t = setTimeout(() => api.contacts(q).then((r) => { if (!live) return; setSug(r.filter((a) => !list.some((x) => x.email.toLowerCase() === a.email.toLowerCase()))); setSugFor(q); setHi(0) }).catch(() => {}), 120)
+    return () => { live = false; clearTimeout(t) }
   }, [q])
+  const picked = (): Addr | null => {
+    if (!sug[hi] || sugFor !== q) return null
+    const typed = q.trim()
+    if (!nav.current && validEmail(typed)) return sug.find((a) => a.email.toLowerCase() === typed.toLowerCase()) ?? null
+    return sug[hi]
+  }
   const add = (a: Addr[]) => { onChange([...list, ...a.filter((x) => !list.some((y) => y.email.toLowerCase() === x.email.toLowerCase()))]); setQ(''); setSug([]) }
   const commit = () => { if (q.trim()) add(parseAddrs(q)) }
   return (
     <div className="c-field" style={{ position: 'relative', flexWrap: 'wrap', paddingTop: 4, paddingBottom: 4 }}>
       <span className="k">{label}</span>
       {list.map((a, i) => (
-        <span key={i} className={`chip${validEmail(a.email) ? '' : ' bad'}`} title={a.email}>
+        <span key={i} className={`chip${validEmail(a.email) ? '' : ' bad'}${movable ? ' movable' : ''}`}
+          title={movable ? L(`${a.email}（右键可移到别的栏）`, `${a.email} (right-click to move)`) : a.email}
+          onContextMenu={movable ? (e) => { e.preventDefault(); menu.openAt(e.clientX, e.clientY, moveTo!.map((m) => ({ label: m.label, run: () => m.run(a) }))) } : undefined}>
           {a.name || a.email}
           <button aria-label={L(`移除 ${a.email}`, `Remove ${a.email}`)} onClick={() => onChange(list.filter((_, j) => j !== i))}><Icon name="x" size={10} /></button>
         </span>
@@ -503,9 +563,11 @@ function Recipients({ id, label, list, onChange, query, onQueryChange, extra }: 
         onBlur={() => setTimeout(commit, 150)}
         onPaste={(e) => { const t = e.clipboardData.getData('text'); if (/[,;\n]/.test(t)) { e.preventDefault(); add(parseAddrs(t)) } }}
         onKeyDown={(e) => {
-          if (e.key === 'ArrowDown' && sug.length) { e.preventDefault(); setHi((hi + 1) % sug.length) }
-          else if (e.key === 'ArrowUp' && sug.length) { e.preventDefault(); setHi((hi - 1 + sug.length) % sug.length) }
-          else if (e.key === 'Enter' || e.key === 'Tab') { if (sug[hi]) { e.preventDefault(); add([sug[hi]]) } else if (q.trim()) { e.preventDefault(); commit() } }
+          // 中文输入法选词时的回车不算提交
+          if (e.nativeEvent.isComposing) return
+          if (e.key === 'ArrowDown' && sug.length) { e.preventDefault(); nav.current = true; setHi((hi + 1) % sug.length) }
+          else if (e.key === 'ArrowUp' && sug.length) { e.preventDefault(); nav.current = true; setHi((hi - 1 + sug.length) % sug.length) }
+          else if (e.key === 'Enter' || e.key === 'Tab') { const p = picked(); if (p) { e.preventDefault(); add([p]) } else if (q.trim()) { e.preventDefault(); commit() } }
           else if (e.key === 'Backspace' && !q && list.length) onChange(list.slice(0, -1))
         }} />
       {extra && <span style={{ marginLeft: 'auto' }}>{extra}</span>}
@@ -518,6 +580,7 @@ function Recipients({ id, label, list, onChange, query, onQueryChange, extra }: 
           ))}
         </div>
       )}
+      {menu.node}
     </div>
   )
 }

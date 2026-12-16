@@ -117,6 +117,11 @@ pub fn fatal(msg: &str) {
     alert(&tr!("Kojoo Mail 启动失败。\n\n{msg}\n\n日志：{}", "Kojoo Mail couldn't start.\n\n{msg}\n\nLog: {}", path_text()));
 }
 
+/// 不算出错的提示（比如「已经在运行了」）：只弹一下，不记成启动失败
+pub fn notice(text: &str) {
+    alert(text);
+}
+
 fn alert(text: &str) {
     #[cfg(windows)]
     unsafe {

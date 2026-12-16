@@ -13,6 +13,7 @@ mod commands;
 mod graph;
 mod i18n;
 mod invoice;
+mod lock;
 mod mailbox;
 mod mcp;
 mod mcp_bridge;
@@ -20,6 +21,7 @@ mod mime;
 mod net;
 mod oauth;
 mod os;
+mod portable;
 mod rules;
 mod secret;
 mod settings;
@@ -169,6 +171,8 @@ fn glass_supported() -> bool {
 }
 
 pub fn show_main(app: &tauri::AppHandle) {
+    // 刚关到托盘、还没来得及锁上就又被打开：先锁上再显示
+    lock::before_show(app);
     if let Some(w) = app.get_webview_window("main") {
         set_low_memory(&w, false);
         let _ = w.unminimize();
@@ -213,9 +217,26 @@ pub fn refresh_badge(ctx: &Arc<Ctx>) {
     });
 }
 
-/// 数据目录：测试时用 KOJOOMAIL_DATA 指定独立目录，不碰正式数据
+/// 数据目录：测试时用 KOJOOMAIL_DATA 指定独立目录，不碰正式数据；便携版放在程序旁边的 data 里
 pub(crate) fn data_dir() -> std::path::PathBuf {
-    std::env::var_os("KOJOOMAIL_DATA").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("KojooMail"))
+    std::env::var_os("KOJOOMAIL_DATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| portable::dir().cloned())
+        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("KojooMail"))
+}
+
+/// 临时文件夹（打开附件时解出来的文件、打印用的网页……）。安装版、每一份便携版、测试实例各用各的：
+/// 共用的话，两边都有「第 1 封邮件的第 1 个附件 报价单.pdf」时后打开的会直接打开先打开的那一份，启动时还会互相清掉对方的
+pub(crate) fn tmp_dir() -> std::path::PathBuf {
+    let base = std::env::temp_dir();
+    if let Some(v) = std::env::var_os("KOJOOMAIL_DATA").filter(|v| !v.is_empty()) {
+        return base.join(format!("KojooMail-{}", portable::path_tag(std::path::Path::new(&v))));
+    }
+    match portable::tag() {
+        Some(t) => base.join(format!("KojooMail-{t}")),
+        None => base.join("KojooMail"),
+    }
 }
 
 pub fn run() {
@@ -235,8 +256,23 @@ pub fn run() {
     HIDDEN_START.store(hidden_start, std::sync::atomic::Ordering::Relaxed);
     // 测试实例（KOJOOMAIL_DATA 指定独立数据目录）不做单实例检查，正式版开着也能跑测试
     let test_instance = std::env::var_os("KOJOOMAIL_DATA").is_some_and(|v| !v.is_empty());
+    // 便携版：同一个文件夹只开一个（portable::claim），不参加「全机只开一个」——开着安装版也能开便携版，两边数据各放各的
+    let portable = portable::dir().is_some();
+    if portable && !test_instance {
+        match portable::claim() {
+            Ok(()) => {}
+            Err(portable::Busy::Running) => {
+                applog::notice(i18n::t("这个文件夹里的 Kojoo Mail 已经在运行了，看一下任务栏右下角的托盘图标。", "Kojoo Mail from this folder is already running. Look for its icon in the system tray."));
+                return;
+            }
+            Err(portable::Busy::Other(e)) => {
+                applog::notice(&tr!("便携版要把数据放在程序旁边的 data 文件夹里，但这个文件夹现在用不了（{e}）。请把整个文件夹放到能写入的位置再打开。", "The portable build keeps its data in the \"data\" folder next to the app, but that folder can't be used right now ({e}). Move the whole folder somewhere writable and try again."));
+                return;
+            }
+        }
+    }
     let mut builder = tauri::Builder::default();
-    if !test_instance {
+    if !test_instance && !portable {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
     }
     let r = builder
@@ -247,12 +283,21 @@ pub fn run() {
         .setup(move |app| {
             let dir = data_dir();
             // 上次打开附件时解出来的临时文件（正被别的程序占着的删不掉，跳过）
-            let _ = std::fs::remove_dir_all(std::env::temp_dir().join("KojooMail"));
+            let _ = std::fs::remove_dir_all(tmp_dir());
             let st = store::Store::open(&dir)?;
+            // 便携版：凭据的名字要带上这份邮件库自己的编号，必须在读任何密码之前定下来
+            portable::bind(&st.conn)?;
+            // 「打开时验证密码」开着的话，窗口出来之前就先锁上
+            lock::init(&st.conn, &dir);
             // 上次退出时没来得及执行的移动：恢复显示
             st.conn.execute("UPDATE messages SET moving=0 WHERE moving=1", [])?;
             // 上次退出时服务器那边还没移动完的：挪回原处，同步时按服务器实际情况对账
-            st.conn.execute("UPDATE messages SET folder_id=orig_folder, uid=orig_uid, orig_folder=NULL, orig_uid=NULL WHERE uid<0 AND orig_folder IS NOT NULL", [])?;
+            st.undo_moves(None);
+            // 挪回去之后各文件夹的未读数 / 总数要重算（这时可能没网，等不到同步来算）
+            let accounts: Vec<i64> = st.conn.prepare("SELECT id FROM accounts").and_then(|mut q| q.query_map([], |r| r.get(0)).map(|it| it.filter_map(|x| x.ok()).collect())).unwrap_or_default();
+            for a in accounts {
+                let _ = st.refresh_counts(a);
+            }
             let (ai_tx, ai_rx) = mpsc::unbounded_channel();
             let (nm_tx, mut nm_rx) = mpsc::unbounded_channel::<Vec<i64>>();
             let http = net::http_client()?;
@@ -283,6 +328,14 @@ pub fn run() {
                 }
             }
             ai::spawn(ctx.clone(), ai_rx);
+            // 启动一分半后补一次上次没分析成 / 没轮到的邮件（只这一次，不是轮询；等账号先连上、正文先取到）
+            {
+                let c = ctx.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                    ai::catch_up(&c);
+                });
+            }
             update::spawn(app.handle().clone());
 
             // 点击系统新邮件通知直达对应邮件（#19）；必须在发出任何通知之前注册
@@ -330,9 +383,25 @@ pub fn run() {
                             }
                             continue;
                         }
-                        if ai::will_auto(&c2, id) {
+                        // 等 AI 分析完再弹的前提是它真会被分析：不在自动取正文范围里的信（一次来了四十多封时较早的那些）
+                        // AI 拿不到正文，等下去提醒永远不来，直接按普通新信提醒
+                        if ai::will_auto(&c2, id) && mailbox::in_prefetch(&c2, id) {
                             c2.pending_notify.lock().unwrap().insert(id, store::now());
                             let _ = c2.ai_tx.send(ai::Job::Auto(id));
+                            // 十分钟还没等到结果就不等了。以前只在「下一批新信到的时候」才回头看有没有等超时的：
+                            // 之后一直没新信的话，这一封的提醒就一直不发
+                            let c3 = c2.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(605)).await;
+                                if c3.pending_notify.lock().unwrap().remove(&id).is_none() {
+                                    return;
+                                }
+                                let mode = settings::load(&c3).notify;
+                                let bulk: bool = c3.store.lock().unwrap().conn.query_row("SELECT bulk FROM messages WHERE id=?", [id], |r| r.get(0)).unwrap_or(true);
+                                if mode == "all" || (mode == "important" && !bulk) {
+                                    ai::notify_msg(&c3, id, None);
+                                }
+                            });
                         } else {
                             let bulk: bool = c2.store.lock().unwrap().conn.query_row("SELECT bulk FROM messages WHERE id=?", [id], |r| r.get(0)).unwrap_or(true);
                             if mode == "all" || !bulk {
@@ -402,8 +471,9 @@ pub fn run() {
                     args = format!("{args} --remote-debugging-port={port}");
                 }
                 wb = wb.additional_browser_args(&args);
-                // 测试实例的 WebView2 数据放在测试目录里：和正在运行的正式版共用会启动失败（参数不同）
-                if std::env::var_os("KOJOOMAIL_DATA").is_some_and(|v| !v.is_empty()) {
+                // 测试实例的 WebView2 数据放在测试目录里：和正在运行的正式版共用会启动失败（参数不同）。
+                // 便携版也放在自己的 data 里：不往系统的用户目录写东西
+                if std::env::var_os("KOJOOMAIL_DATA").is_some_and(|v| !v.is_empty()) || portable::dir().is_some() {
                     wb = wb.data_directory(dir.join("webview"));
                 }
             }
@@ -509,13 +579,20 @@ pub fn run() {
                 if TRAY_OK.load(std::sync::atomic::Ordering::Relaxed) && settings::load(&ctx).close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    // 开了「打开时验证密码」：窗口一收起就锁（先给界面一点时间把写到一半的邮件存成草稿，见 lock::request）
+                    lock::request(window.app_handle());
                     if let Some(w) = window.app_handle().get_webview_window("main") {
                         set_low_memory(&w, true);
                     }
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let handler: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
+            lock::lock_status,
+            lock::lock_unlock,
+            lock::lock_set,
+            lock::lock_now,
             commands::bootstrap,
             commands::oauth_login,
             commands::mark_view_read,
@@ -553,10 +630,13 @@ pub fn run() {
             commands::add_account,
             commands::update_account,
             commands::remove_account,
+            commands::account_local_only,
             commands::retry_account,
             commands::account_order,
             commands::send_mail,
             commands::precheck_send,
+            commands::send_ticket,
+            commands::send_ticket_cancel,
             commands::save_draft,
             commands::list_drafts,
             commands::delete_draft,
@@ -597,12 +677,22 @@ pub fn run() {
             backup::import_backup,
             update::check_update,
             update::install_update,
-            commands::has_ai_key,
+            commands::ai_status,
             commands::status_list,
             commands::quit,
             commands::show_main,
             commands::ui_lang,
-        ])
+            ]);
+            // 锁着的时候（「打开时验证密码」），界面的请求只放行白名单里的那几个，其余在这里统一拒掉：
+            // 新加的命令不用各自记得检查，默认就是锁着不能调
+            move |invoke| {
+                if !lock::gate(invoke.message.command()) {
+                    invoke.resolver.reject(i18n::t("已锁定，请先输入密码", "Locked. Enter the password first."));
+                    return true;
+                }
+                handler(invoke)
+            }
+        })
         .build(tauri::generate_context!());
     match r {
         Ok(app) => app.run(|_h, _ev| {

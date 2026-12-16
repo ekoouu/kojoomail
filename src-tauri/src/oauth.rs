@@ -322,15 +322,18 @@ async fn token_call(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) ->
     let r = match send(http).await {
         Ok(r) => r,
         Err(e) if crate::net::http_fallback_direct(url, &e) => {
-            crate::applog::info("登录换令牌经系统代理失败，改直连再试");
-            send(crate::net::http_direct())
-                .await
-                .map_err(|e2| net(tr!("连不上登录服务器：{e2}", "Can't reach the sign-in server: {e2}")))?
+            // 代理那一次为什么不行也记下来：直连多半也连不上（国内直连谷歌），只留直连的报错就看不出是代理的问题
+            crate::applog::info(&format!("登录换令牌经系统代理失败（{}），改直连再试", crate::net::why(&e)));
+            send(crate::net::http_direct()).await.map_err(|e2| {
+                let e2 = crate::net::why(&e2);
+                net(tr!("连不上登录服务器：{e2}", "Can't reach the sign-in server: {e2}"))
+            })?
         }
         Err(e) => {
             if let Some(msg) = crate::net::custom_proxy_err(url, &e) {
                 return Err(net(msg));
             }
+            let e = crate::net::why(&e);
             return Err(net(tr!("连不上登录服务器：{e}", "Can't reach the sign-in server: {e}")));
         }
     };

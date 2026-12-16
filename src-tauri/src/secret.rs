@@ -3,14 +3,26 @@
 use anyhow::{anyhow, Result};
 use std::sync::Mutex;
 
-/// AI 密钥缓存（界面每次刷新都要问「配好了没有」，别每次都去读凭据管理器）
-static AI_CACHE: Mutex<Option<Option<String>>> = Mutex::new(None);
+/// AI 密钥缓存，按钥匙名记（界面每次刷新都要问「配好了没有」，别每次都去读凭据管理器）
+static AI_CACHE: Mutex<Option<std::collections::HashMap<String, Option<String>>>> = Mutex::new(None);
+
+/// 是不是某一家模型服务的密钥
+fn is_ai(key: &str) -> bool {
+    key == AI_KEY || key.starts_with(AI_KEY_PREFIX)
+}
+
+fn ai_cache_forget(key: &str) {
+    if let Some(m) = AI_CACHE.lock().unwrap().as_mut() {
+        m.remove(key);
+    }
+}
 
 fn service() -> String {
     // 测试实例用单独的凭据命名空间
     match std::env::var("KOJOOMAIL_DATA") {
         Ok(v) if !v.is_empty() => "KojooMail-test".into(),
-        _ => "KojooMail".into(),
+        // 便携版用自己的名字，不和安装版共用（见 portable::vault）
+        _ => crate::portable::vault().unwrap_or_else(|| "KojooMail".into()),
     }
 }
 
@@ -211,24 +223,29 @@ fn with_vault<T>(f: impl FnOnce(&mut Vault) -> T) -> T {
 // ───── 对外 ─────
 
 pub fn set(key: &str, value: &str) -> Result<()> {
-    if key == AI_KEY {
-        *AI_CACHE.lock().unwrap() = None;
+    if is_ai(key) {
+        ai_cache_forget(key);
     }
     let r = if USE_VAULT { with_vault(|v| v.put(&Keychain, key, value)) } else { raw_set(key, value) };
+    // 写的工夫别处可能又读了一次、把旧值记回了缓存：写完再忘一次
+    if is_ai(key) {
+        ai_cache_forget(key);
+    }
     r.map_err(|e| anyhow!(tr!("保存密码失败：{e}", "Couldn't save the password: {e}")))
 }
 
 /// 读凭据，读不到和没有都算没有。要判断「账号的密码在不在」别用它，用 `read`
 pub fn get(key: &str) -> Option<String> {
-    if key == AI_KEY {
+    if is_ai(key) {
         let mut c = AI_CACHE.lock().unwrap();
-        if let Some(v) = c.as_ref() {
+        let c = c.get_or_insert_with(Default::default);
+        if let Some(v) = c.get(key) {
             return v.clone();
         }
         // 界面每次刷新都会问到这里：上次没读到就不再去碰钥匙串（不引出系统弹窗），也不把「没读到」记成「没有」
         let r = if USE_VAULT { with_vault(|v| v.read(&Keychain, key, true)) } else { raw_read(key) };
-        let v = r.ok()?.map(|s| unwrap_ai_key(&s));
-        *c = Some(v.clone());
+        let v = r.ok()?.map(|s| unwrap_ai_key(&s)).filter(|s| !s.is_empty());
+        c.insert(key.to_string(), v.clone());
         return v;
     }
     read(key).ok().flatten()
@@ -251,13 +268,16 @@ pub fn retry_now() {
 }
 
 pub fn delete(key: &str) {
-    if key == AI_KEY {
-        *AI_CACHE.lock().unwrap() = None;
+    if is_ai(key) {
+        ai_cache_forget(key);
     }
     if USE_VAULT {
         with_vault(|v| v.remove(&Keychain, key));
     }
     raw_delete(key);
+    if is_ai(key) {
+        ai_cache_forget(key);
+    }
 }
 
 /// 凭据版本号：用户改了密码、重新登录时加一。worker 靠它判断「要不要立刻重新登录」，
@@ -276,7 +296,14 @@ pub fn account_key(account_id: i64) -> String {
     format!("account-{account_id}")
 }
 
+/// 老版本只有一家模型服务时密钥存的位置；现在是 id 为 default 那一家的
 pub const AI_KEY: &str = "ai-api-key";
+const AI_KEY_PREFIX: &str = "ai-key-";
+
+/// 某一家模型服务的密钥在凭据库里叫什么（id 见 `settings::AiService`）
+pub fn ai_key_name(id: &str) -> String {
+    if id == crate::settings::AI_DEFAULT_ID { AI_KEY.into() } else { format!("{AI_KEY_PREFIX}{id}") }
+}
 
 /// 密钥框里粘贴的是整段配置（New API / One API 后台「复制配置」给的 {"_type":…,"key":"sk-…","url":…} 这类）时，取出里面的密钥。
 /// 普通密钥原样返回。2026-11-16：整段当密钥发出去，网关回 401 Invalid token
@@ -472,6 +499,14 @@ mod tests {
         assert_eq!(v.read(&f, "ai-api-key", false).unwrap(), None);
         assert_eq!(Vault::default().read(&f, "ai-api-key", false).unwrap(), None);
         assert_eq!(Vault::default().read(&f, "account-1", false).unwrap().as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn ai_key_names() {
+        assert_eq!(super::ai_key_name("default"), super::AI_KEY);
+        assert_eq!(super::ai_key_name("k3f9"), "ai-key-k3f9");
+        assert!(super::is_ai(&super::ai_key_name("default")) && super::is_ai(&super::ai_key_name("k3f9")));
+        assert!(!super::is_ai(&super::account_key(3)));
     }
 
     #[test]

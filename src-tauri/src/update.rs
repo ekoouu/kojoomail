@@ -25,7 +25,40 @@ pub struct UpdateInfo {
     notes: String,
 }
 
+/// 这一份是不是由系统的包管理器装的、归它更新（比如 Arch 的 AUR 包）。是的话返回包管理器的名字。
+/// 认的是打包时放的记号文件 /usr/share/kojoomail/package-managed（内容 = 名字，见 docs/aur.md）。
+/// 这种装法下程序不能自己更新：它以为自己是 .deb 装的，会去调那个系统上没有的 dpkg，装上了也和包管理器记的文件对不上
+pub fn managed_by() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    managed_file()
+}
+
+fn managed_file() -> Option<String> {
+    let name = std::fs::read_to_string("/usr/share/kojoomail/package-managed").ok()?;
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+    Some(if name.is_empty() { crate::i18n::t("系统的包管理器", "your package manager").to_string() } else { name })
+}
+
+fn managed_msg(m: &str) -> String {
+    tr!("这一份 Kojoo Mail 是通过 {m} 安装的，请用它来更新（程序自己不更新，免得和它打架）", "This copy of Kojoo Mail was installed through {m}. Please update it there (the app doesn't update itself, to avoid conflicts).")
+}
+
+/// 便携版（见 portable.rs）不能自己装更新：更新包是安装程序，会装到系统的用户目录里去，变成另一份。
+/// 有新版照样提示，点「更新」时告诉用户怎么换
+fn portable_msg() -> String {
+    crate::i18n::t(
+        "这是便携版，不能自己更新。到 GitHub 发布页下载新的 portable 压缩包，解压后覆盖现在的文件（data 文件夹别删，数据都在里面）；用 Scoop 装的运行 scoop update kojoomail",
+        "This is the portable build, which can't update itself. Download the new portable zip from the GitHub releases page and extract it over the current files (keep the data folder: everything is in there). If you installed with Scoop, run: scoop update kojoomail",
+    )
+    .into()
+}
+
 async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
+    if let Some(m) = managed_by() {
+        return Err(managed_msg(&m));
+    }
     let u = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| tr!("检查更新失败：{e}", "Couldn't check for updates: {e}"))?;
     Ok(u.map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone().unwrap_or_default() }))
 }
@@ -33,6 +66,10 @@ async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
 /// 后台定时检查（调试版和测试实例不查）
 pub fn spawn(app: AppHandle) {
     if cfg!(debug_assertions) || std::env::var_os("KOJOOMAIL_DATA").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    if let Some(m) = managed_by() {
+        crate::applog::info(&format!("这一份由 {m} 管理，不自己查更新"));
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -60,6 +97,12 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> 
 /// 返回 Ok(false) 表示已经是最新版（前端直接收起卡片并提示），正常安装重启不会返回
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<bool, String> {
+    if let Some(m) = managed_by() {
+        return Err(managed_msg(&m));
+    }
+    if crate::portable::dir().is_some() {
+        return Err(portable_msg());
+    }
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err(crate::i18n::t("正在下载更新，请稍候", "An update is already downloading").into());
     }
