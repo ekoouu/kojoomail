@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>加入交流群 · Kojoo Mail</title>
+<meta name="description" content="加入 Kojoo Mail 开发与用户交流 QQ 群（1135805857），获取最新版本动态、提建议或交流多邮箱与 AI 使用技巧。">
+<link rel="canonical" href="https://kojoomail.songxxai.com/qq.html">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<main class="wrap doc">
+  <header class="top">
+    <a class="back" href="./"><img class="logo" src="icon.png" alt=""><span class="name">Kojoo Mail</span></a>
+  </header>
+
+  <h1>开源社区与交流群</h1>
+  <p class="meta">Kojoo Mail 免费开源，欢迎在 GitHub 点一颗 Star 支持，或加入 QQ 群一起交流反馈。</p>
+
+  <section class="qq-box">
+    <img class="qq-qr" src="qq-group.jpg" alt="Kojoo mail开发交流群二维码（群号 1135805857）" width="260">
+    <div class="qq-info">
+      <h2>Kojoo mail开发交流群</h2>
+      <p class="qq-desc">使用答疑、功能建议、新版本与 iOS TestFlight 内测动态都会在群里同步。</p>
+      <div class="qq-num-row">
+        <span class="qq-label">QQ 群号</span>
+        <code id="qq-num" class="qq-num">1135805857</code>
+        <button id="copy-btn" class="btn sm" type="button">复制群号</button>
+      </div>
+      <p class="actions qq-actions">
+        <a class="btn primary" href="https://github.com/ekoouu/kojoomail" target="_blank" rel="noopener">★ 去 GitHub 点 Star</a>
+        <a class="btn" href="https://github.com/ekoouu/kojoomail/issues" target="_blank" rel="noopener">提问题 / 建议</a>
+      </p>
+      <p class="note">打开手机 QQ 扫一扫上方二维码，或直接搜索群号 1135805857 加入。</p>
+    </div>
+  </section>
+
+  <footer class="foot" style="margin-top:40px">
+    <a href="./">首页 Home</a>
+    <a href="https://kojoomail.songxxai.com/privacy">Privacy Policy 隐私政策</a>
+    <a href="https://kojoomail.songxxai.com/terms">Terms of Service 服务条款</a>
+    <span>Contact 联系：<a href="mailto:eko@kojoo.co">eko@kojoo.co</a></span>
+  </footer>
+</main>
+<script>
+(function () {
+  var btn = document.getElementById('copy-btn');
+  if (!btn) return;
+  btn.addEventListener('click', function () {
+    var num = '1135805857';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(num).then(done, fallback);
+    } else {
+      fallback();
+    }
+    function done() {
+      btn.textContent = '已复制';
+      setTimeout(function () { btn.textContent = '复制群号'; }, 2000);
+    }
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = num;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) {}
+      document.body.removeChild(ta);
+    }
+  });
+})();
+</script>
+</body>
+</html>
