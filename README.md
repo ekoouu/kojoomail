@@ -11,6 +11,7 @@
   <a href="https://github.com/ekoouu/kojoomail/releases/latest"><b>下载</b></a> ·
   <a href="#能做什么">功能</a> ·
   <a href="#隐私">隐私</a> ·
+  <a href="#交流与参与">QQ 交流群</a> ·
   <a href="#从源码编译">从源码编译</a>
 </p>
 
@@ -26,7 +27,7 @@
 
 每天在 QQ 邮箱、公司邮箱、Gmail、Outlook 之间来回切，重要的询盘被通知和广告淹掉，回一封英文邮件要先翻译再斟酌——**Kojoo Mail 把这些合到一个窗口里**：所有账号的邮件按时间排在一起，AI 先帮你读一遍，告诉你哪封要紧、要做什么、可以怎么回。
 
-它是一个桌面软件，邮件只存在你自己的电脑上。AI 用你自己的密钥，不经过我们的服务器。界面有中文和英文，默认跟随系统语言，可以在「设置 → 通用」里切换。
+它是一个桌面软件（同时提供 iOS TestFlight 测试端），邮件只存在你自己的设备上。AI 用你自己的密钥，不经过我们的服务器。界面有中文和英文，默认跟随系统语言，可以在「设置 → 通用与外观」里切换。
 
 ## 能做什么
 
@@ -34,7 +35,7 @@
 
 QQ、网易 163/126、Gmail、Outlook、iCloud、企业邮箱和任何支持 IMAP 的邮箱。所有账号按时间排在一起，每个账号一个颜色；回信时自动用收信的那个身份发出，不会用错邮箱。
 
-Outlook 支持**一键登录**（浏览器里授权，不用填密码）；Gmail 使用 **16 位应用专用密码**（开启 Google 两步验证后在 [apppasswords](https://myaccount.google.com/apppasswords) 生成，不受 Google 未审核应用 100 用户上限影响；此前已一键授权的老账号继续正常使用）。软件默认实时跟随系统代理连接邮件服务器和 AI 接口，国内用 Gmail / OpenAI 不用开全局；系统代理不稳定时，也可以在「设置 → 通用 → 代理」里自己填代理地址，或者选不用代理。
+Outlook 支持**一键登录**（浏览器里授权，不用填密码）；Gmail 默认使用 **16 位应用专用密码**（开启 Google 两步验证后在 [apppasswords](https://myaccount.google.com/apppasswords) 生成，不受 Google 未审核应用 100 用户上限影响；若公司 / 学校账号禁用应用专用密码或开启了「高级保护」，也支持在界面里直接填入或导入自己免费的 Google Cloud 桌面客户端 ID 走一键登录，见 [配置说明](docs/oauth-setup.md)；此前已一键授权的老账号继续正常使用）。软件默认实时跟随系统代理连接邮件服务器和 AI 接口，国内用 Gmail / OpenAI 不用开全局；系统代理不稳定时，也可以在「设置 → 隐私与网络」里配置自定义 HTTP 代理（支持用户名密码，密码仅存系统凭据库）或直连，并支持在「设置 → 账号」里按邮箱单独指定代理。
 
 ### AI 批注：打开之前就知道这封信要干嘛
 
@@ -70,17 +71,18 @@ Outlook 支持**一键登录**（浏览器里授权，不用填密码）；Gmail
 
 <img alt="待办" src="docs/images/feature-todo.jpg">
 
-AI 从邮件里提出来的待办和你自己加的放在一起，按今天、本周、以后排好。点一下就跳回那封邮件处理。
+AI 从邮件里提出来的待办和你自己加的放在一起（自动跳过广告、通知和订阅邮件），支持**按时间 / 按邮件**切换视图、两级**主任务与子任务**拆解，以及无截止日期 AI 待办自动过期。点一下就跳回那封邮件处理。
 
 ### 还有这些
 
 | | |
 |---|---|
 | **重点** | 你标的星标，加上 AI 判断需要尽快处理的 |
-| **待跟进** | 你发出去 3 天以上、对方还没回的邮件 |
+| **桌面通知中心** | 4 档通知范围（全部 / 普通跳过广告 / 仅重点 / 关闭）、分账号独立策略、3 档隐私预览、跨午夜免打扰、前台静默、全平台提示音与实时状态诊断；Windows 安装版/Scoop 自动注册系统通知，纯便携版默认零注册表右下角轻量弹窗 |
+| **待跟进** | 你发出去超过设定天数（1–30 天，默认 3 天）对方还没回的邮件；支持排除转发邮件、忽略指定邮箱/域名及单封自定义跟进时间 |
 | **发票台账** | 邮件附件里的发票自动列成一张表：重复收到的只算一张，按购买方 / 月份筛选，一键导出压缩包和汇总表；可以建「项目」（按抬头、日期范围、邮箱设条件），符合的发票自动归集、整项目导出 |
 | **稍后处理** | 把邮件暂时收起来，到点再出现 |
-| **会话视图** | 同一来回的邮件在列表里合成一行，点开按时间看整串；回复、归档、删除仍只针对单封（默认关闭，在「设置 → 通用」打开） |
+| **会话视图** | 同一来回的邮件在列表里合成一行，点开按时间看整串；回复、归档、删除仍只针对单封（默认关闭，在「设置 → 通用与外观」打开） |
 | **邮件规则** | 新邮件到达收件箱时，按发件人、收件人、主题、有没有附件自动移动到文件夹、归档、移到垃圾邮件、标为已读或重点；规则在本机执行，不会删除邮件，也不会自动发信 |
 | **批量与文件夹管理** | 支持 Shift 连选与全选列表（最多 5000 封），批量归档、标已读 / 未读、移动或删除；侧栏可直接新建、建子文件夹、重命名和删除文件夹 |
 | **验证码** | 收到验证码邮件时，通知里直接显示验证码，打开邮件可一键复制；本机识别，不经过 AI |
@@ -137,11 +139,14 @@ Windows 任务管理器里的内存（作者日常使用，Windows 11，2026 年
 | Windows 10/11（64 位） | `KojooMail_版本号_x64-setup.exe` |
 | Windows 便携版（免安装，解压就用） | `KojooMail_版本号_x64-portable.zip` |
 | macOS 11 及以上（Apple 芯片和 Intel 芯片通用） | `KojooMail_版本号_universal.dmg` |
-| Linux（x86_64 通用免安装，测试版） | `KojooMail_版本号_amd64.AppImage` |
-| Linux Debian / Ubuntu（x86_64，测试版） | `KojooMail_版本号_amd64.deb` |
-| Linux Fedora / RHEL / openSUSE（x86_64，测试版） | `KojooMail_版本号_x86_64.rpm` |
+| Linux（x86_64 通用免安装） | `KojooMail_版本号_amd64.AppImage` |
+| Linux Debian / Ubuntu（x86_64） | `KojooMail_版本号_amd64.deb` |
+| Linux Fedora / RHEL / openSUSE（x86_64） | `KojooMail_版本号_x86_64.rpm` |
+| iOS 26+（iPhone · TestFlight 公测端） | [加入 TestFlight 公开测试](https://testflight.apple.com/join/48zkjcHJ) |
 
-Windows 和 macOS 版有新版本时会提示你，点一下就能更新。
+Windows、macOS 和 Linux 版均支持应用内签名校验自动更新（有新版本时会弹出更新卡片）。
+
+> **关于 iOS 测试端**：iOS 端同样坚持纯本地直连邮箱服务器、无中转后端，并支持与桌面端通过加密备份文件（`.kjm-backup`）双向导入账号与配置；受纯本地架构限制，移动端目前不含云端后台实时推送，打开 App 即刻同步最新邮件。iOS 端源码目前暂未开源，仅作为独立测试端提供。
 
 Windows 上也可以用 [Scoop](https://scoop.sh) 装（装的就是便携版）：
 
@@ -152,7 +157,7 @@ scoop install kojoomail
 
 便携版把邮件和设置放在程序旁边的 `data` 文件夹里，不写系统目录；更新时下载新的压缩包解压覆盖（Scoop 用 `scoop update kojoomail`）。邮箱密码和 AI 密钥仍然在这台电脑的凭据管理器里，不在文件夹里：拷到另一台电脑后要重新填一次。
 
-> Linux 版目前为测试体验版（基于 Ubuntu 22.04 / glibc 2.35 构建，兼容主流发行版），暂未开启自动更新，也暂未内置 Gmail / Outlook 一键登录（请先使用密码或应用专用密码登录），欢迎在 [#1](https://github.com/ekoouu/kojoomail/issues/1) 反馈使用体验。
+> Linux 版基于 Ubuntu 22.04 / glibc 2.35 构建，兼容主流发行版（Arch Linux 用户也可通过 AUR `kojoomail-bin` 安装）；欢迎在 [#1](https://github.com/ekoouu/kojoomail/issues/1) 反馈使用体验。
 > macOS 版暂时没有苹果开发者签名，第一次打开要去「系统设置 → 隐私与安全性」点「仍要打开」。
 > Windows 版暂时没有代码签名，安装时如果弹出「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」。
 
@@ -181,9 +186,17 @@ bash scripts/build-linux.sh        # Linux（AppImage / DEB / RPM）
 | `tests/` | 单元测试和端到端测试 |
 | `scripts/` | 构建、图标、截图脚本 |
 
-## 参与
+## 交流与参与
 
-欢迎提 Issue 和 Pull Request。提交前请看 [CONTRIBUTING.md](CONTRIBUTING.md)。
+如果 Kojoo Mail 帮到了你，欢迎点右上角 **★ Star** 支持一下开源项目，也让更多人看到它。
+
+欢迎加入 **Kojoo mail开发交流群**（QQ 群号：`1135805857`），反馈问题、提功能建议、交流多邮箱与 AI 使用技巧，或关注新版本与内测动态：
+
+<p>
+  <img alt="Kojoo mail开发交流群二维码（群号 1135805857）" src="docs/images/qq-group.jpg" width="240">
+</p>
+
+也欢迎直接提 Issue 和 Pull Request。提交代码前请看 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 接下来打算做什么、哪些已经在做，见 [路线图](https://github.com/ekoouu/kojoomail/issues/6)。每一版改了什么，见 [Releases](https://github.com/ekoouu/kojoomail/releases)。
 

@@ -6,6 +6,11 @@ use std::sync::Mutex;
 /// AI 密钥缓存，按钥匙名记（界面每次刷新都要问「配好了没有」，别每次都去读凭据管理器）
 static AI_CACHE: Mutex<Option<std::collections::HashMap<String, Option<String>>>> = Mutex::new(None);
 
+/// 需内存缓存的凭据名（界面每次刷新都会问「配好了没有」，别每次去碰凭据管理器 / Mac 钥匙串弹窗）
+fn is_cached(key: &str) -> bool {
+    is_ai(key) || key == GOOGLE_OAUTH_SECRET || key == PROXY_AUTH_GLOBAL || key.starts_with(PROXY_AUTH_PREFIX)
+}
+
 /// 是不是某一家模型服务的密钥
 fn is_ai(key: &str) -> bool {
     key == AI_KEY || key.starts_with(AI_KEY_PREFIX)
@@ -47,6 +52,14 @@ fn raw_set(key: &str, value: &str) -> Result<(), String> {
 fn raw_delete(key: &str) {
     if let Ok(e) = entry(key) {
         let _ = e.delete_credential();
+    }
+}
+
+fn raw_delete_checked(key: &str) -> Result<(), String> {
+    let e = entry(key).map_err(|x| x.to_string())?;
+    match e.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(x) => Err(x.to_string()),
     }
 }
 
@@ -212,6 +225,22 @@ impl Vault {
             self.dropped.clear();
         }
     }
+
+    /// 删除（严格检查结果）：读不到或写不进钥匙串时返回 Err，不静默当成功
+    fn remove_checked(&mut self, b: &dyn Backend, key: &str) -> Result<(), String> {
+        self.load(b, false)?;
+        let old = self.map.as_mut().unwrap().insert(key.to_string(), String::new());
+        if let Err(e) = self.save(b) {
+            let m = self.map.as_mut().unwrap();
+            match old {
+                Some(o) => m.insert(key.to_string(), o),
+                None => m.remove(key),
+            };
+            return Err(e);
+        }
+        self.dropped.remove(key);
+        Ok(())
+    }
 }
 
 static VAULT: Mutex<Option<Vault>> = Mutex::new(None);
@@ -223,12 +252,12 @@ fn with_vault<T>(f: impl FnOnce(&mut Vault) -> T) -> T {
 // ───── 对外 ─────
 
 pub fn set(key: &str, value: &str) -> Result<()> {
-    if is_ai(key) {
+    if is_cached(key) {
         ai_cache_forget(key);
     }
     let r = if USE_VAULT { with_vault(|v| v.put(&Keychain, key, value)) } else { raw_set(key, value) };
     // 写的工夫别处可能又读了一次、把旧值记回了缓存：写完再忘一次
-    if is_ai(key) {
+    if is_cached(key) {
         ai_cache_forget(key);
     }
     r.map_err(|e| anyhow!(tr!("保存密码失败：{e}", "Couldn't save the password: {e}")))
@@ -236,7 +265,7 @@ pub fn set(key: &str, value: &str) -> Result<()> {
 
 /// 读凭据，读不到和没有都算没有。要判断「账号的密码在不在」别用它，用 `read`
 pub fn get(key: &str) -> Option<String> {
-    if is_ai(key) {
+    if is_cached(key) {
         let mut c = AI_CACHE.lock().unwrap();
         let c = c.get_or_insert_with(Default::default);
         if let Some(v) = c.get(key) {
@@ -244,7 +273,7 @@ pub fn get(key: &str) -> Option<String> {
         }
         // 界面每次刷新都会问到这里：上次没读到就不再去碰钥匙串（不引出系统弹窗），也不把「没读到」记成「没有」
         let r = if USE_VAULT { with_vault(|v| v.read(&Keychain, key, true)) } else { raw_read(key) };
-        let v = r.ok()?.map(|s| unwrap_ai_key(&s)).filter(|s| !s.is_empty());
+        let v = r.ok()?.map(|s| if is_ai(key) { unwrap_ai_key(&s) } else { s.trim().to_string() }).filter(|s| !s.is_empty());
         c.insert(key.to_string(), v.clone());
         return v;
     }
@@ -260,6 +289,14 @@ pub fn read(key: &str) -> Result<Option<String>, String> {
     if USE_VAULT { with_vault(|v| v.read(&Keychain, key, false)) } else { raw_read(key) }
 }
 
+/// Mac 合并钥匙串是否已经载入内存（Windows/Linux 始终为真；用于避免在 Mac 主线程建窗前触发钥匙串弹窗）
+pub fn vault_loaded() -> bool {
+    if !USE_VAULT {
+        return true;
+    }
+    VAULT.lock().unwrap().as_ref().is_some_and(|v| v.map.is_some())
+}
+
 /// 用户点了「重试」：忘掉刚才的失败，下一次读直接去问钥匙串
 pub fn retry_now() {
     if USE_VAULT {
@@ -268,16 +305,32 @@ pub fn retry_now() {
 }
 
 pub fn delete(key: &str) {
-    if is_ai(key) {
+    if is_cached(key) {
         ai_cache_forget(key);
     }
     if USE_VAULT {
         with_vault(|v| v.remove(&Keychain, key));
     }
     raw_delete(key);
-    if is_ai(key) {
+    if is_cached(key) {
         ai_cache_forget(key);
     }
+}
+
+/// 严格删除凭据：凭据库拒绝或出错时返回 Err，避免界面误报「已清除」
+pub fn delete_checked(key: &str) -> Result<(), String> {
+    if is_cached(key) {
+        ai_cache_forget(key);
+    }
+    let res = if USE_VAULT {
+        with_vault(|v| v.remove_checked(&Keychain, key))
+    } else {
+        raw_delete_checked(key)
+    };
+    if is_cached(key) {
+        ai_cache_forget(key);
+    }
+    res
 }
 
 /// 凭据版本号：用户改了密码、重新登录时加一。worker 靠它判断「要不要立刻重新登录」，
@@ -299,6 +352,43 @@ pub fn account_key(account_id: i64) -> String {
 /// 老版本只有一家模型服务时密钥存的位置；现在是 id 为 default 那一家的
 pub const AI_KEY: &str = "ai-api-key";
 const AI_KEY_PREFIX: &str = "ai-key-";
+/// 用户自备的 Google OAuth 客户端密钥（BYOC；Client ID 存在设置里，Secret 只存系统凭据库）
+pub const GOOGLE_OAUTH_SECRET: &str = "google-oauth-secret";
+/// 全局自定义代理的账号密码（JSON {"u":"...","p":"..."}，仅存系统凭据库，绝不写进设置或数据库）
+pub const PROXY_AUTH_GLOBAL: &str = "proxy-auth-global";
+const PROXY_AUTH_PREFIX: &str = "proxy-auth-acc-";
+
+pub fn account_proxy_key(account_id: i64) -> String {
+    format!("{PROXY_AUTH_PREFIX}{account_id}")
+}
+
+/// 打包代理账密供系统凭据库存储，并绑定规范化后的代理地址（地址变了绝不把旧密码发给新代理）
+pub fn encode_proxy_auth(user: &str, pass: &str, addr: &str) -> String {
+    serde_json::json!({ "u": user, "p": pass, "a": addr.trim().to_ascii_lowercase() }).to_string()
+}
+
+/// 解析凭据库里存的代理账密：(user, pass, bound_addr)；全空、缺绑定地址或损坏返回 None
+pub fn decode_proxy_auth(raw: &str) -> Option<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let u = v.get("u").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let p = v.get("p").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let a = v.get("a").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    if (u.is_empty() && p.is_empty()) || a.is_empty() {
+        None
+    } else {
+        Some((u, p, a))
+    }
+}
+
+/// 仅当凭据绑定的代理地址与当前目标地址完全一致时才返回 (user, pass)
+pub fn decode_proxy_auth_for(raw: &str, expected_addr: &str) -> Option<(String, String)> {
+    let want = expected_addr.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let (u, p, bound) = decode_proxy_auth(raw)?;
+    bound.eq_ignore_ascii_case(want).then_some((u, p))
+}
 
 /// 某一家模型服务的密钥在凭据库里叫什么（id 见 `settings::AiService`）
 pub fn ai_key_name(id: &str) -> String {

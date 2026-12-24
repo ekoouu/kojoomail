@@ -7,14 +7,13 @@ use crate::store::now;
 use crate::text;
 use crate::{secret, settings, Ctx};
 use anyhow::{anyhow, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
-use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
 
 pub enum Job {
@@ -57,7 +56,7 @@ const SYSTEM: &str = r#"你是邮件助理，帮用户快速处理邮件。<emai
 - priority：high / normal / low。需要用户今天处理、客户询盘、有截止时间的为 high；营销和自动通知为 low
 - reason：一句话说明为什么是这个优先级
 - facts：最多 4 个关键要点，每个 {"k":"短标签","v":"值"}，例如数量、条款、金额、截止时间。没有就 []
-- todos：需要用户做的事，每个 {"text":"动词开头的一句话","due":"YYYY-MM-DD 或 null"}。通知、广告、订阅为 []
+- todos：只有明确要求用户本人采取具体行动的事项才提取，每个 {"text":"动词开头的一句话","due":"YYYY-MM-DD 或 null"}（邮件里有截止、到期、会议或付款日期务必填入 due）。广告、促销、优惠券、账单自动扣款通知、系统提醒、订阅推送、纯抄送知会一律返回 []
 - reply：如果需要回复，用对方的语言写一封简短得体的回复草稿（不确定的价格、日期用 [方括号占位]）；不需要回复就留空
 - reply_lang：回复语言代码，如 en、zh"#;
 
@@ -770,9 +769,9 @@ async fn analyze(ctx: &Arc<Ctx>, id: i64, force: bool, retry: bool) -> Result<()
         ctx.pending_notify.lock().unwrap().remove(&id);
         return Ok(());
     };
-    // 不分析：等着 AI 结果的新邮件提醒按普通邮件发出去
+    // 不分析：等着 AI 结果的新邮件提醒交给通知模块按结果放行或过滤
     let skip = |ctx: &Arc<Ctx>| {
-        finish_notify(ctx, id, None);
+        crate::notify::on_ai_done(ctx, id, None);
         Ok(())
     };
     // 上次没分析成的（state 2）：补做时当成还没分析过
@@ -790,7 +789,7 @@ async fn analyze(ctx: &Arc<Ctx>, id: i64, force: bool, retry: bool) -> Result<()
             )?;
             drop(st);
             let _ = ctx.app.emit("ai-state", serde_json::json!({ "msgId": id, "state": "done" }));
-            finish_notify(ctx, id, Some(("low", local_category(m.bulk_kind), String::new())));
+            crate::notify::on_ai_done(ctx, id, Some(("low", local_category(m.bulk_kind), String::new())));
             return Ok(());
         }
         if !m.ai_allowed || !s.ai_auto || now() - m.date > 7 * 86400 {
@@ -863,7 +862,7 @@ async fn analyze(ctx: &Arc<Ctx>, id: i64, force: bool, retry: bool) -> Result<()
             }
             drop(st);
             let _ = ctx.app.emit("ai-state", serde_json::json!({ "msgId": id, "state": "failed", "error": e.to_string() }));
-            finish_notify(ctx, id, None);
+            crate::notify::on_ai_done(ctx, id, None);
         }
         Ok((v, model)) => {
             // 每日用量只算分析成了的：服务出问题那阵子一封封失败不该把当天的额度吃光
@@ -895,7 +894,7 @@ async fn analyze(ctx: &Arc<Ctx>, id: i64, force: bool, retry: bool) -> Result<()
                 )?;
                 drop(st);
                 let _ = ctx.app.emit("ai-state", serde_json::json!({ "msgId": id, "state": "done" }));
-                finish_notify(ctx, id, Some((priority.as_str(), category.as_str(), String::new())));
+                crate::notify::on_ai_done(ctx, id, Some((priority.as_str(), category.as_str(), String::new())));
                 return Ok(());
             }
             // 批注和待办一起写：写到一半出错就都不算，别留下「批注换了、待办没了」
@@ -905,14 +904,18 @@ async fn analyze(ctx: &Arc<Ctx>, id: i64, force: bool, retry: bool) -> Result<()
                  VALUES(?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![id, get("summary"), category, priority, get("reason"), serde_json::to_string(&facts)?, get("reply"), lang_code(&get("reply_lang")), model, now()],
             )?;
-            // 设置里关了「自动生成待办」就不提取（已有的不动）
+            // 设置里关了「自动生成待办」就不提取（已有的不动）；
+            // 广告/群发/通知/订阅/低优先级邮件硬拦截，即使模型幻觉输出 todos 也绝不写入（LINUX DO #78）
             if todos_on {
-                write_ai_todos(&st.conn, id, m.account_id, &priority, &m.subject, if m.from_name.is_empty() { &m.from_addr } else { &m.from_name }, &v)?;
+                let empty_todos = serde_json::json!({ "todos": [] });
+                let todo_src = if should_skip_ai_todos(m.bulk, &category, &priority) { &empty_todos } else { &v };
+                let summary = get("summary");
+                write_ai_todos(&st.conn, id, m.account_id, &priority, &m.subject, &summary, if m.from_name.is_empty() { &m.from_addr } else { &m.from_name }, todo_src)?;
             }
             tx.commit()?;
             drop(st);
             let _ = ctx.app.emit("ai-state", serde_json::json!({ "msgId": id, "state": "done" }));
-            finish_notify(ctx, id, Some((priority.as_str(), category.as_str(), get("summary"))));
+            crate::notify::on_ai_done(ctx, id, Some((priority.as_str(), category.as_str(), get("summary"))));
         }
     }
     Ok(())
@@ -930,33 +933,80 @@ fn complete(v: &Value, classify: bool) -> bool {
     has("category") && (classify || has("summary"))
 }
 
+/// 这些邮件绝不自动生成待办：群发/营销头（bulk）、通知、订阅、低优先级
+pub(crate) fn should_skip_ai_todos(bulk: bool, category: &str, priority: &str) -> bool {
+    bulk || matches!(category, "通知" | "订阅") || priority == "low"
+}
+
 /// 写入这封信 AI 提取的待办：同一封信重新分析时替换 AI 提取的那部分。
 /// 用户勾掉或删除过这封信的 AI 待办（done>=1），重新分析不再动它的待办，返回 false。
-fn write_ai_todos(conn: &rusqlite::Connection, msg_id: i64, account_id: i64, priority: &str, subject: &str, from: &str, v: &Value) -> rusqlite::Result<bool> {
-    let settled: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM todos WHERE msg_id=?1 AND source='ai' AND done>=1)", [msg_id], |r| r.get(0))?;
+/// 同封信有 2 条及以上待办时，自动建 1 条主任务 + N 条子任务（GitHub #31），单条保持平级。
+fn write_ai_todos(
+    conn: &rusqlite::Connection,
+    msg_id: i64,
+    account_id: i64,
+    priority: &str,
+    subject: &str,
+    summary: &str,
+    from: &str,
+    v: &Value,
+) -> rusqlite::Result<bool> {
+    // 用户已完成、删除，或修改过文字/截止时间/层级（edited=1）的待办：重新分析绝不覆盖或清空
+    let settled: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM todos WHERE msg_id=?1 AND source='ai' AND (done>=1 OR edited=1))", [msg_id], |r| r.get(0))?;
     if settled {
         return Ok(false);
     }
     // 模型漏了 todos 字段：原来的待办不动。明确给了数组（哪怕是空的）才替换
     let Some(todos) = v.get("todos").and_then(|x| x.as_array()) else { return Ok(false) };
-    // 给了待办、但没有一条能用（字段名写错之类）：也不动原来的
     // 只看会写进去的前 5 条（和下面写入的范围一致）：否则前 5 条都是空的、第 6 条才有内容时，旧的删了新的一条也没写
-    if !todos.is_empty() && !todos.iter().take(5).any(|t| t.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.trim().is_empty())) {
+    let mut parsed: Vec<(String, Option<i64>)> = Vec::new();
+    for t in todos.iter().take(5) {
+        let txt = t.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let due = t
+            .get("due")
+            .and_then(|x| x.as_str())
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .and_then(|d| d.and_hms_opt(18, 0, 0))
+            .and_then(|d| d.and_local_timezone(chrono::Local).single().map(|x| x.timestamp()));
+        parsed.push((txt.chars().take(120).collect(), due));
+    }
+    if !todos.is_empty() && parsed.is_empty() {
         return Ok(false);
     }
+    // 先删子任务再删主任务，避免外键 ON DELETE SET NULL 做无谓改写
+    conn.execute("DELETE FROM todos WHERE msg_id=? AND source='ai' AND done=0 AND parent_id IS NOT NULL", [msg_id])?;
     conn.execute("DELETE FROM todos WHERE msg_id=? AND source='ai' AND done=0", [msg_id])?;
-    {
-        for t in todos.iter().take(5) {
-            let txt = t.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-            if txt.is_empty() {
-                continue;
-            }
-            let due = t.get("due").and_then(|x| x.as_str()).and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).and_then(|d| d.and_hms_opt(18, 0, 0)).map(|d| d.and_local_timezone(chrono::Local).single().map(|x| x.timestamp())).flatten();
+    let prio = if priority == "high" { "high" } else { "normal" };
+    let ts = now();
+    if parsed.len() >= 2 {
+        let title_src = if !subject.trim().is_empty() {
+            subject.trim()
+        } else if !summary.trim().is_empty() {
+            summary.trim()
+        } else {
+            parsed[0].0.as_str()
+        };
+        let parent_title: String = title_src.chars().take(100).collect();
+        let parent_due = parsed.iter().filter_map(|(_, d)| *d).min();
+        conn.execute(
+            "INSERT INTO todos(msg_id, account_id, text, due, priority, source, src_subject, src_from, created, parent_id) VALUES(?,?,?,?,?, 'ai', ?, ?, ?, NULL)",
+            params![msg_id, account_id, parent_title, parent_due, prio, subject, from, ts],
+        )?;
+        let parent_id = conn.last_insert_rowid();
+        for (txt, due) in parsed {
             conn.execute(
-                "INSERT INTO todos(msg_id, account_id, text, due, priority, source, src_subject, src_from, created) VALUES(?,?,?,?,?, 'ai', ?, ?, ?)",
-                params![msg_id, account_id, txt.chars().take(120).collect::<String>(), due, if priority == "high" { "high" } else { "normal" }, subject, from, now()],
+                "INSERT INTO todos(msg_id, account_id, text, due, priority, source, src_subject, src_from, created, parent_id) VALUES(?,?,?,?,?, 'ai', ?, ?, ?, ?)",
+                params![msg_id, account_id, txt, due, prio, subject, from, ts, parent_id],
             )?;
         }
+    } else if let Some((txt, due)) = parsed.into_iter().next() {
+        conn.execute(
+            "INSERT INTO todos(msg_id, account_id, text, due, priority, source, src_subject, src_from, created, parent_id) VALUES(?,?,?,?,?, 'ai', ?, ?, ?, NULL)",
+            params![msg_id, account_id, txt, due, prio, subject, from, ts],
+        )?;
     }
     Ok(true)
 }
@@ -965,96 +1015,6 @@ fn write_ai_todos(conn: &rusqlite::Connection, msg_id: i64, account_id: i64, pri
 pub fn wait_code(ctx: &Ctx, id: i64) -> bool {
     let Some(m) = load_msg(ctx, id) else { return false };
     !m.has_body && m.folder_role == "inbox" && m.size < PREFETCH_MAX && text::code_hint(&m.subject) && text::find_code(&m.subject, "").is_none()
-}
-
-/// 等正文的验证码邮件：正文到了（或等够了）就发提醒，只发一次
-pub fn code_ready(ctx: &Ctx, id: i64) {
-    if ctx.code_wait.lock().unwrap().remove(&id) {
-        notify_msg(ctx, id, None);
-    }
-}
-
-/// 新邮件提醒：等 AI 出结果后再决定要不要打扰用户
-fn finish_notify(ctx: &Arc<Ctx>, id: i64, ai: Option<(&str, &str, String)>) {
-    let pending = ctx.pending_notify.lock().unwrap().remove(&id).is_some();
-    if !pending {
-        return;
-    }
-    let mode = settings::load(ctx).notify;
-    let important = match &ai {
-        Some((p, c, _)) => *p == "high" || *c == "询盘",
-        None => true, // AI 失败或跳过：按普通新邮件处理
-    };
-    let bulk = matches!(&ai, Some((_, c, _)) if *c == "通知" || *c == "订阅");
-    if mode == "none" || (mode == "important" && (!important || bulk)) {
-        return;
-    }
-    notify_msg(ctx, id, ai.map(|x| x.2));
-}
-
-/// 系统通知 id → 邮件 id（上限 500 条循环淘汰，供点击通知直达邮件使用）
-static NOTIF_MAP: OnceLock<Mutex<(i32, VecDeque<i32>, HashMap<i32, i64>)>> = OnceLock::new();
-
-fn alloc_notif_id(msg_id: i64) -> i32 {
-    let lock = NOTIF_MAP.get_or_init(|| Mutex::new((0, VecDeque::new(), HashMap::new())));
-    let mut g = lock.lock().unwrap();
-    let nid = if g.0 >= i32::MAX - 1 { 1 } else { g.0 + 1 };
-    g.0 = nid;
-    if g.1.len() >= 500 {
-        if let Some(old) = g.1.pop_front() {
-            g.2.remove(&old);
-        }
-    }
-    g.1.push_back(nid);
-    g.2.insert(nid, msg_id);
-    nid
-}
-
-pub fn notif_msg_id(nid: i32) -> Option<i64> {
-    NOTIF_MAP.get()?.lock().unwrap().2.get(&nid).copied()
-}
-
-pub fn notify_msg(ctx: &Ctx, id: i64, summary: Option<String>) {
-    let row: Option<(String, String, String, String, String)> = {
-        let st = ctx.store.lock().unwrap();
-        st.conn
-            .query_row(
-                "SELECT m.from_name, m.from_addr, m.subject, a.label, substr(m.body_text, 1, 4000) FROM messages m JOIN accounts a ON a.id=m.account_id WHERE m.id=?",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    };
-    let Some((name, addr, subject, label, text)) = row else { return };
-    let who = if name.is_empty() { addr } else { name };
-    // 验证码放最前面：不用点开邮件就能看到（本机规则识别，不调模型）
-    let code = text::find_code(&subject, &text);
-    let mut body = subject;
-    if let Some(c) = code {
-        body = format!("{} {c}\n{body}", crate::i18n::t("验证码", "Code"));
-    }
-    if let Some(s) = summary.filter(|s| !s.is_empty()) {
-        body = format!("{body}\n{s}");
-    }
-    let s = settings::load(ctx);
-    if !s.notify_preview {
-        body = crate::i18n::t("有一封新邮件", "New email").into();
-    }
-    let mut title = format!("{who} · {label}");
-    // 锁着的时候（「打开时验证密码」）通知里不露发件人、主题、验证码
-    if crate::lock::is_locked() {
-        title = "Kojoo Mail".into();
-        body = crate::i18n::t("有一封新邮件", "New email").into();
-    }
-    let nid = alloc_notif_id(id);
-    let mut n = ctx.app.notification().builder().id(nid).title(title).body(body);
-    // Mac 上不带提示音名字通知就是无声的；这个名字是系统默认提示音。Windows 的通知本来就有声音，所以不传
-    if cfg!(target_os = "macos") && s.notify_sound {
-        n = n.sound("NSUserNotificationDefaultSoundName");
-    }
-    let _ = n.show();
 }
 
 /// 调 OpenAI 兼容接口，按顺序换模型、换服务，返回 (JSON, 用到的模型)
@@ -1159,6 +1119,9 @@ async fn chat(ctx: &Ctx, to: &Target, system: &str, user: &str, max_tokens: u32,
             }
         };
         open()?;
+        if let Err(msg) = crate::net::ensure_proxy_ok_url(None, &url) {
+            return Err(anyhow::Error::new(Unreachable(msg)));
+        }
         let resp = match send(&ctx.http).await {
             Ok(r) => r,
             Err(e) if crate::net::http_fallback_direct(&url, &e) => {
@@ -1637,51 +1600,73 @@ mod tests {
                 .unwrap();
             }
             let v = serde_json::json!({"todos":[{"text":"甲","due":null},{"text":"乙","due":"2026-11-20"}]});
+            let v1 = serde_json::json!({"todos":[{"text":"单条任务","due":null}]});
             let count = |msg: i64| -> i64 { c.query_row("SELECT COUNT(*) FROM todos WHERE msg_id=?", [msg], |r| r.get(0)).unwrap() };
-            // 第一次写入
-            assert!(write_ai_todos(c, 1, 1, "normal", "S", "x", &v).unwrap());
-            assert_eq!(count(1), 2);
+            let children_of_msg = |msg: i64| -> i64 { c.query_row("SELECT COUNT(*) FROM todos WHERE msg_id=? AND parent_id IS NOT NULL", [msg], |r| r.get(0)).unwrap() };
+            // 广告/通知/订阅/低优先硬拦截检查（#78）
+            assert!(should_skip_ai_todos(true, "其他", "normal"));
+            assert!(should_skip_ai_todos(false, "通知", "normal"));
+            assert!(should_skip_ai_todos(false, "订阅", "high"));
+            assert!(should_skip_ai_todos(false, "个人", "low"));
+            assert!(!should_skip_ai_todos(false, "询盘", "high"));
+            assert!(!should_skip_ai_todos(false, "待办", "normal"));
+            // 第一次写入：2 条自动归为主任务 + 2 条子任务（共 3 行，主任务继承最早 due）
+            assert!(write_ai_todos(c, 1, 1, "normal", "合同审核", "请审核合同", "x", &v).unwrap());
+            assert_eq!(count(1), 3);
+            assert_eq!(children_of_msg(1), 2);
+            let parent_due: Option<i64> = c.query_row("SELECT due FROM todos WHERE msg_id=1 AND parent_id IS NULL", [], |r| r.get(0)).unwrap();
+            assert!(parent_due.is_some());
+            // 单条待办保持平级，不套主任务
+            assert!(write_ai_todos(c, 2, 1, "normal", "S", "", "x", &v1).unwrap());
+            assert_eq!(count(2), 1);
+            assert_eq!(children_of_msg(2), 0);
             // 模型漏了 todos 字段：原来的待办不动；明确给了空数组才清掉（拿第 2 封试，试完清干净）
-            assert!(write_ai_todos(c, 2, 1, "normal", "S", "x", &v).unwrap());
-            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "x", &serde_json::json!({"summary":"只有摘要"})).unwrap());
-            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "x", &serde_json::json!({"todos":[{"task":"字段名写错了"}]})).unwrap());
-            assert_eq!(count(2), 2);
-            assert!(write_ai_todos(c, 2, 1, "normal", "S", "x", &serde_json::json!({"todos":[]})).unwrap());
+            assert!(write_ai_todos(c, 2, 1, "normal", "S", "", "x", &v).unwrap());
+            assert_eq!(count(2), 3);
+            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "", "x", &serde_json::json!({"summary":"只有摘要"})).unwrap());
+            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "", "x", &serde_json::json!({"todos":[{"task":"字段名写错了"}]})).unwrap());
+            assert_eq!(count(2), 3);
+            assert!(write_ai_todos(c, 2, 1, "normal", "S", "", "x", &serde_json::json!({"todos":[]})).unwrap());
             assert_eq!(count(2), 0);
             // 都没处理过：替换而不是累加
-            assert!(write_ai_todos(c, 1, 1, "normal", "S", "x", &v).unwrap());
-            assert_eq!(count(1), 2);
+            assert!(write_ai_todos(c, 1, 1, "normal", "合同审核", "请审核合同", "x", &v).unwrap());
+            assert_eq!(count(1), 3);
+            // 用户改过文字/日期/层级（edited=1）：重新分析（哪怕返回空数组）绝不抹掉用户修改
+            c.execute("UPDATE todos SET edited=1 WHERE id=(SELECT MIN(id) FROM todos WHERE msg_id=1)", []).unwrap();
+            assert!(!write_ai_todos(c, 1, 1, "normal", "合同审核", "请审核合同", "x", &serde_json::json!({"todos":[]})).unwrap());
+            assert_eq!(count(1), 3);
+            c.execute("UPDATE todos SET edited=0 WHERE msg_id=1", []).unwrap();
             // 勾掉一条：不再动
             c.execute("UPDATE todos SET done=1 WHERE id=(SELECT MIN(id) FROM todos WHERE msg_id=1)", []).unwrap();
-            assert!(!write_ai_todos(c, 1, 1, "normal", "S", "x", &v).unwrap());
-            assert_eq!(count(1), 2);
+            assert!(!write_ai_todos(c, 1, 1, "normal", "合同审核", "请审核合同", "x", &v).unwrap());
+            assert_eq!(count(1), 3);
             let done1: i64 = c.query_row("SELECT COUNT(*) FROM todos WHERE msg_id=1 AND done=1", [], |r| r.get(0)).unwrap();
             assert_eq!(done1, 1);
             // 删掉一条（留记号 done=2）：不再动
-            assert!(write_ai_todos(c, 2, 1, "normal", "S", "x", &v).unwrap());
+            assert!(write_ai_todos(c, 2, 1, "normal", "S", "", "x", &v).unwrap());
             c.execute("UPDATE todos SET done=2 WHERE id=(SELECT MIN(id) FROM todos WHERE msg_id=2)", []).unwrap();
-            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "x", &v).unwrap());
-            assert_eq!(count(2), 2);
+            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "", "x", &v).unwrap());
+            assert_eq!(count(2), 3);
             // 一键清除：先各摆一条手动加的（一条没办、一条办完）
             c.execute("INSERT INTO todos(text, priority, source, created, done) VALUES('手动没办', 'normal', 'manual', 0, 0), ('手动办完', 'normal', 'manual', 0, 1), ('来源邮件没了的 AI 待办', 'normal', 'ai', 0, 1)", []).unwrap();
             let shown = || -> i64 { c.query_row("SELECT COUNT(*) FROM todos WHERE done<2", [], |r| r.get(0)).unwrap() };
             let all = || -> i64 { c.query_row("SELECT COUNT(*) FROM todos", [], |r| r.get(0)).unwrap() };
-            assert_eq!(crate::commands::clear_todos(c, "乱写").unwrap(), None);
+            assert_eq!(crate::commands::clear_todos(c, "乱写", 14).unwrap(), None);
             // 清已完成：有来源邮件的 AI 待办留记号；手动办完的、来源邮件已经不在的 AI 待办真删；没办的都不动
             let (s0, a0) = (shown(), all());
-            assert_eq!(crate::commands::clear_todos(c, "done").unwrap(), Some(3));
+            assert_eq!(crate::commands::clear_todos(c, "done", 14).unwrap(), Some(3));
             assert_eq!((shown(), all()), (s0 - 3, a0 - 2));
             let manual_open: i64 = c.query_row("SELECT COUNT(*) FROM todos WHERE source='manual' AND done=0", [], |r| r.get(0)).unwrap();
             assert_eq!(manual_open, 1);
             // 清 AI 生成的：只动 AI 没办的，手动没办的还在
             let ai_open: i64 = c.query_row("SELECT COUNT(*) FROM todos WHERE done=0 AND source='ai'", [], |r| r.get(0)).unwrap();
-            assert_eq!(crate::commands::clear_todos(c, "ai").unwrap(), Some(ai_open as usize));
+            assert_eq!(crate::commands::clear_todos(c, "ai", 14).unwrap(), Some(ai_open as usize));
             assert_eq!(shown(), 1);
             // 清全部：一条看得见的都不剩；清过的邮件重新分析不会又冒出来
-            assert_eq!(crate::commands::clear_todos(c, "all").unwrap(), Some(1));
+            assert_eq!(crate::commands::clear_todos(c, "all", 14).unwrap(), Some(1));
             assert_eq!(shown(), 0);
-            assert!(!write_ai_todos(c, 1, 1, "normal", "S", "x", &v).unwrap());
-            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "x", &v).unwrap());
+            assert!(!write_ai_todos(c, 1, 1, "normal", "S", "", "x", &v).unwrap());
+            assert!(!write_ai_todos(c, 2, 1, "normal", "S", "", "x", &v).unwrap());
             assert_eq!(shown(), 0);
         }
         let _ = std::fs::remove_dir_all(&d);

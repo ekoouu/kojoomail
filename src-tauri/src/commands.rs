@@ -47,6 +47,16 @@ pub struct AccountOut {
     ai_level: String,
     /// 下载多久的历史邮件，天；0 = 全部
     history: i64,
+    /// 分账号代理：global | off | custom
+    proxy_mode: String,
+    /// 自定义代理地址 host:port（仅 proxy_mode = custom）
+    proxy_addr: String,
+    /// 已保存的自定义代理用户名（不暴露密码）
+    proxy_user: String,
+    /// 是否已保存自定义代理密码
+    proxy_has_pass: bool,
+    /// 分账号提醒档位：inherit | all | normal | important | none
+    notify_mode: String,
 }
 
 /// AI 分类名（和 ai.rs 的提示词一致）；常用分类只能从这里选
@@ -89,6 +99,8 @@ pub struct MsgLite {
     ai_summary: String,
     open_todos: i64,
     later: Option<i64>,
+    /// 单封自定义待跟进时间（时间戳，秒）
+    followup_at: Option<i64>,
     /// 按会话显示时：这一行代表的整串会话的情况
     #[serde(skip_serializing_if = "Option::is_none")]
     thread: Option<ThreadInfo>,
@@ -122,6 +134,11 @@ pub struct TodoOut {
     src_subject: String,
     src_from: String,
     created: i64,
+    /// 所属主任务 id（最多两级，子任务非空，主任务/普通待办为 None）
+    parent_id: Option<i64>,
+    /// 数据库里真实挂在这个主任务下的未删子任务总数 / 已完成数（筛选视图下不失真）
+    child_total: i64,
+    child_done: i64,
 }
 
 #[derive(Serialize)]
@@ -142,11 +159,20 @@ pub struct MsgFull {
     todos: Vec<TodoOut>,
     /// 本机识别出的验证码（没有为空）：读信页给「复制验证码」
     code: String,
+    /// 已发送邮件：是否关闭跟进提醒 / 对方是否已回复（与待跟进列表共用口径）
+    followup_off: bool,
+    followup_replied: bool,
 }
 
-const LITE_COLS: &str = "m.id, m.account_id, m.folder_id, f.role, m.from_name, m.from_addr, m.to_json, m.subject, m.snippet, m.date, m.seen, m.flagged, m.answered, m.has_att, m.bulk,
-    IFNULL(ai.category,''), IFNULL(ai.priority,''), IFNULL(ai.summary,''),
-    (SELECT COUNT(*) FROM todos t WHERE t.msg_id = m.id AND t.done = 0), m.later_until";
+fn lite_cols(s: &Settings, t: i64) -> String {
+    let active = crate::assist::todo_active_cond("t", s.ai_todo_expire_days, t);
+    let leaf = crate::assist::todo_leaf_cond("t");
+    format!(
+        "m.id, m.account_id, m.folder_id, f.role, m.from_name, m.from_addr, m.to_json, m.subject, m.snippet, m.date, m.seen, m.flagged, m.answered, m.has_att, m.bulk,
+         IFNULL(ai.category,''), IFNULL(ai.priority,''), IFNULL(ai.summary,''),
+         (SELECT COUNT(*) FROM todos t WHERE t.msg_id = m.id AND t.done = 0 AND {active} AND {leaf}), m.later_until, m.followup_at"
+    )
+}
 
 fn lite_row(r: &rusqlite::Row) -> rusqlite::Result<MsgLite> {
     let to_json: String = r.get(6)?;
@@ -171,6 +197,7 @@ fn lite_row(r: &rusqlite::Row) -> rusqlite::Result<MsgLite> {
         ai_summary: r.get(17)?,
         open_todos: r.get(18)?,
         later: r.get(19)?,
+        followup_at: r.get(20)?,
         thread: None,
     })
 }
@@ -189,20 +216,171 @@ fn todo_row(r: &rusqlite::Row) -> rusqlite::Result<TodoOut> {
         src_subject: r.get(9)?,
         src_from: r.get(10)?,
         created: r.get(11)?,
+        parent_id: r.get(12)?,
+        child_total: 0,
+        child_done: 0,
     })
 }
-const TODO_COLS: &str = "id, msg_id, account_id, text, due, priority, done, done_at, source, src_subject, src_from, created";
+const TODO_COLS: &str = "id, msg_id, account_id, text, due, priority, done, done_at, source, src_subject, src_from, created, parent_id";
+
+fn fill_child_counts(conn: &rusqlite::Connection, items: &mut [TodoOut]) -> rusqlite::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut map: std::collections::HashMap<i64, (i64, i64)> = std::collections::HashMap::new();
+    let mut q = conn.prepare("SELECT parent_id, COUNT(*), IFNULL(SUM(done=1), 0) FROM todos WHERE parent_id IS NOT NULL AND done<2 GROUP BY parent_id")?;
+    for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?.filter_map(|x| x.ok()) {
+        map.insert(row.0, (row.1, row.2));
+    }
+    for it in items.iter_mut() {
+        if let Some(&(tot, dn)) = map.get(&it.id) {
+            it.child_total = tot;
+            it.child_done = dn;
+        }
+    }
+    Ok(())
+}
+
+/// 用户明确请求清除的代理凭据键（即使系统凭据库删除失败，本进程内也不再回读）
+static CLEARED_PROXY_KEYS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+pub fn is_proxy_key_cleared(key: &str) -> bool {
+    CLEARED_PROXY_KEYS.lock().unwrap().contains(key)
+}
+
+pub(crate) fn mark_proxy_key_cleared(key: &str, cleared: bool) {
+    let mut g = CLEARED_PROXY_KEYS.lock().unwrap();
+    if cleared {
+        g.insert(key.to_string());
+    } else {
+        g.remove(key);
+    }
+}
+
+/// 仅当凭据库中现有代理账密不是绑定给 keep_addr 时才删除，防止慢速清理任务误删用户刚保存的新地址账密
+fn delete_old_proxy_secret_if_stale(key: String, keep_addr: Option<String>) {
+    if let Some(addr) = keep_addr.as_deref().and_then(crate::net::clean_addr) {
+        if let Ok(Some(raw)) = secret::read(&key) {
+            if secret::decode_proxy_auth_for(&raw, &addr).is_some() {
+                return;
+            }
+        }
+    }
+    secret::delete(&key);
+}
+
+fn proxy_auth_meta(key: &str, expected_addr: &str) -> (String, bool) {
+    let Some(clean) = crate::net::clean_addr(expected_addr) else {
+        return (String::new(), false);
+    };
+    if !secret::vault_loaded() || is_proxy_key_cleared(key) {
+        return (String::new(), false);
+    }
+    match secret::get(key).and_then(|raw| secret::decode_proxy_auth_for(&raw, &clean)) {
+        Some((u, p)) => (u, !p.is_empty()),
+        None => (String::new(), false),
+    }
+}
+
+/// 同步所有（或单个）账号的分账号代理设置与凭据到 net.rs（凭据严格校验绑定地址，换地址绝不复发旧密码；无效自定义地址进入阻断态）
+pub fn hydrate_proxy_auth(ctx: &Ctx, only_account: Option<i64>) {
+    settings::apply_global_proxy(&settings::load(ctx));
+    let rows: Vec<(i64, String, String)> = {
+        let st = ctx.store.lock().unwrap();
+        if let Some(aid) = only_account {
+            st.conn
+                .query_row("SELECT id, proxy_mode, proxy_addr FROM accounts WHERE id=?", [aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+                .into_iter()
+                .collect()
+        } else {
+            st.conn
+                .prepare("SELECT id, proxy_mode, proxy_addr FROM accounts")
+                .and_then(|mut q| {
+                    let v = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(|x| x.ok()).collect();
+                    Ok(v)
+                })
+                .unwrap_or_default()
+        }
+    };
+    let unlocked = secret::vault_loaded();
+    let mut dirty_ids: Vec<i64> = Vec::new();
+    for (id, mode, mut addr) in rows {
+        if addr.contains('@') {
+            addr.clear();
+            dirty_ids.push(id);
+        }
+        let key = secret::account_proxy_key(id);
+        let clean = if mode == "custom" { crate::net::clean_addr(&addr) } else { None };
+        let auth = match (&clean, unlocked, is_proxy_key_cleared(&key)) {
+            (Some(a), true, false) => secret::get(&key)
+                .and_then(|raw| secret::decode_proxy_auth_for(&raw, a))
+                .map(|(user, pass)| crate::net::ProxyAuth { user, pass }),
+            _ => None,
+        };
+        let eff_addr = if mode == "custom" { clean.as_deref().unwrap_or(addr.as_str()) } else { "" };
+        crate::net::configure_account(id, &mode, eff_addr, auth);
+    }
+    if !dirty_ids.is_empty() {
+        let st = ctx.store.lock().unwrap();
+        for id in dirty_ids {
+            let _ = st.conn.execute("UPDATE accounts SET proxy_addr='' WHERE id=?", [id]);
+        }
+        crate::applog::warn("检测到旧版账号代理地址含内嵌账密，已清空地址并暂停连接，请在「设置 → 账号」重新填写");
+    }
+}
+
+pub fn load_account_proxies(ctx: &Ctx) {
+    hydrate_proxy_auth(ctx, None);
+}
+
+fn reconnect_account_worker(ctx: &Ctx, id: i64) {
+    if let Some(w) = ctx.workers.lock().unwrap().get(&id) {
+        w.send(Op::Reconnect);
+        w.retry();
+    }
+}
+
+fn reconnect_global_proxy_workers(ctx: &Ctx) {
+    let ids: Vec<i64> = {
+        let st = ctx.store.lock().unwrap();
+        st.conn
+            .prepare("SELECT id FROM accounts WHERE proxy_mode='global'")
+            .and_then(|mut q| {
+                let v = q.query_map([], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+                Ok(v)
+            })
+            .unwrap_or_default()
+    };
+    let workers = ctx.workers.lock().unwrap();
+    for id in ids {
+        if let Some(w) = workers.get(&id) {
+            w.send(Op::Reconnect);
+            w.retry();
+        }
+    }
+}
 
 fn accounts(ctx: &Ctx) -> Res<Vec<AccountOut>> {
     let st = ctx.store.lock().unwrap();
     let mut q = st
         .conn
-        .prepare("SELECT id, email, display_name, label, color, provider, imap_host, imap_port, smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, auth, focus, ai_level, history FROM accounts ORDER BY sort, id")
+        .prepare("SELECT id, email, display_name, label, color, provider, imap_host, imap_port, smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, auth, focus, ai_level, history, proxy_mode, proxy_addr, notify_mode FROM accounts ORDER BY sort, id")
         .map_err(e)?;
     let v = q
         .query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let proxy_mode: String = r.get(18)?;
+            let proxy_addr: String = r.get(19)?;
+            let notify_mode: String = r.get(20)?;
+            let (proxy_user, proxy_has_pass) = if proxy_mode == "custom" {
+                proxy_auth_meta(&secret::account_proxy_key(id), &proxy_addr)
+            } else {
+                (String::new(), false)
+            };
             Ok(AccountOut {
-                id: r.get(0)?,
+                id,
                 email: r.get(1)?,
                 display_name: r.get(2)?,
                 label: r.get(3)?,
@@ -220,6 +398,11 @@ fn accounts(ctx: &Ctx) -> Res<Vec<AccountOut>> {
                 focus: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
                 ai_level: r.get(16)?,
                 history: r.get(17)?,
+                proxy_mode,
+                proxy_addr,
+                proxy_user,
+                proxy_has_pass,
+                notify_mode,
             })
         })
         .map_err(e)?
@@ -258,6 +441,8 @@ pub struct Boot {
     version: String,
     /// 这个版本配好了哪些一键登录（gmail / outlook）
     oauth: Vec<String>,
+    /// 用户自备的 Google 客户端 ID 是否已同时保存了对应的客户端密钥（BYOC；不暴露密钥本身，Mac 走被动缓存不弹窗）
+    google_oauth_has_secret: bool,
     /// 当前界面语言（zh / en）：「跟随系统」由后端按系统语言定，前端照用，两边不会不一致
     lang: &'static str,
     /// 程序自己的完整路径：设置页生成 MCP 配置片段用
@@ -266,6 +451,10 @@ pub struct Boot {
     portable: bool,
     /// 数据实际放在哪个文件夹（便携版在程序旁边，设置页要显示真实位置）
     data_dir: String,
+    /// 全局自定义代理已保存的用户名（不暴露密码）
+    proxy_user: String,
+    /// 全局自定义代理是否已保存密码
+    proxy_has_pass: bool,
 }
 
 #[derive(Serialize)]
@@ -287,16 +476,28 @@ pub(crate) fn inbox_unread(conn: &rusqlite::Connection) -> i64 {
 }
 
 fn counts(ctx: &Ctx) -> Counts {
+    let s = settings::load(ctx);
     let st = ctx.store.lock().unwrap();
     let q = |sql: &str| -> i64 { st.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let t = now();
+    let todo_active = crate::assist::todo_active_cond("", s.ai_todo_expire_days, t);
+    let todo_leaf = crate::assist::todo_leaf_cond("");
+    let fw = crate::assist::followup_where(t, &s);
+    let followups = st
+        .conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id=m.folder_id WHERE {}", fw.sql),
+            params_from_iter(fw.params.iter()),
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     Counts {
         inbox_unread: inbox_unread(&st.conn),
         important: q("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id=m.folder_id LEFT JOIN ai ON ai.msg_id=m.id WHERE m.moving=0 AND f.role NOT IN ('trash','junk','sent','drafts') AND (m.flagged=1 OR ((ai.priority='high' OR ai.category='询盘') AND m.seen=0))"),
-        todos: q("SELECT COUNT(*) FROM todos WHERE done=0"),
+        todos: q(&format!("SELECT COUNT(*) FROM todos WHERE done=0 AND {todo_active} AND {todo_leaf}")),
         later: q(&format!("SELECT COUNT(*) FROM messages WHERE later_until > {t} AND moving=0")),
         drafts: q("SELECT COUNT(*) FROM drafts"),
-        followups: q(&format!("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id=m.folder_id WHERE {}", crate::assist::followup_where(t))),
+        followups,
         bills: q("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id=m.folder_id LEFT JOIN ai ON ai.msg_id=m.id WHERE m.moving=0 AND m.seen=0 AND f.role NOT IN ('trash','junk','sent','drafts') AND (ai.category='账单' OR f.name LIKE '%发票%' OR f.name LIKE '%invoice%')"),
     }
 }
@@ -304,20 +505,29 @@ fn counts(ctx: &Ctx) -> Counts {
 #[tauri::command]
 pub async fn bootstrap(ctx: State<'_, Arc<Ctx>>) -> Res<Boot> {
     let used = ctx.store.lock().unwrap().ai_used_today();
+    let s = settings::load(&ctx);
+    let (proxy_user, proxy_has_pass) = if s.proxy_mode == "custom" {
+        proxy_auth_meta(secret::PROXY_AUTH_GLOBAL, &s.proxy_addr)
+    } else {
+        (String::new(), false)
+    };
     Ok(Boot {
         accounts: accounts(&ctx)?,
         folders: folders(&ctx)?,
-        settings: settings::load(&ctx),
+        settings: s,
         status: ctx.status.lock().unwrap().values().cloned().collect(),
         ai_configured: ai::configured(&ctx),
         ai_used_today: used,
         counts: counts(&ctx),
         version: env!("CARGO_PKG_VERSION").into(),
         oauth: ["gmail", "outlook"].iter().filter(|p| oauth::available(p)).map(|p| p.to_string()).collect(),
+        google_oauth_has_secret: secret::get(secret::GOOGLE_OAUTH_SECRET).is_some(),
         lang: crate::i18n::code(),
         exe_path: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         portable: crate::portable::dir().is_some(),
         data_dir: crate::data_dir().display().to_string(),
+        proxy_user,
+        proxy_has_pass,
     })
 }
 
@@ -376,7 +586,10 @@ pub struct ListOut {
 
 #[tauri::command]
 pub async fn list_messages(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<ListOut> {
-    let (base, args) = list_base(&q);
+    let s = settings::load(&ctx);
+    let t = now();
+    let cols = lite_cols(&s, t);
+    let (base, args) = list_base(&q, &s);
     let local_all = bulk_local_all(&ctx);
     let st = ctx.store.lock().unwrap();
     if matches!(q.filter.as_deref(), Some("cat:通知" | "cat:订阅" | "bulk")) {
@@ -392,10 +605,10 @@ pub async fn list_messages(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<ListOu
         let mut stmt = st
             .conn
             .prepare(&format!(
-                "SELECT * FROM (SELECT {LITE_COLS}, m.date AS t_date, m.thread_id AS t_id, ROW_NUMBER() OVER (PARTITION BY {THREAD_KEY} ORDER BY m.date DESC, m.id DESC) AS t_rn {base}) WHERE t_rn = 1 ORDER BY t_date DESC LIMIT ? OFFSET ?"
+                "SELECT * FROM (SELECT {cols}, m.date AS t_date, m.thread_id AS t_id, ROW_NUMBER() OVER (PARTITION BY {THREAD_KEY} ORDER BY m.date DESC, m.id DESC) AS t_rn {base}) WHERE t_rn = 1 ORDER BY t_date DESC LIMIT ? OFFSET ?"
             ))
             .map_err(e)?;
-        let rows: Vec<(MsgLite, i64)> = stmt.query_map(params_from_iter(a2.iter()), |r| Ok((lite_row(r)?, r.get(21)?))).map_err(e)?.filter_map(|x| x.ok()).collect();
+        let rows: Vec<(MsgLite, i64)> = stmt.query_map(params_from_iter(a2.iter()), |r| Ok((lite_row(r)?, r.get(22)?))).map_err(e)?.filter_map(|x| x.ok()).collect();
         let mut items = Vec::with_capacity(rows.len());
         for (mut m, tid) in rows {
             if tid != 0 {
@@ -409,7 +622,7 @@ pub async fn list_messages(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<ListOu
     let mut a2 = args.clone();
     a2.push(q.limit.clamp(1, 300).into());
     a2.push(q.offset.max(0).into());
-    let mut stmt = st.conn.prepare(&format!("SELECT {LITE_COLS} {base} ORDER BY m.date DESC LIMIT ? OFFSET ?")).map_err(e)?;
+    let mut stmt = st.conn.prepare(&format!("SELECT {cols} {base} ORDER BY m.date DESC LIMIT ? OFFSET ?")).map_err(e)?;
     let items = stmt.query_map(params_from_iter(a2.iter()), lite_row).map_err(e)?.filter_map(|x| x.ok()).collect();
     Ok(ListOut { items, total })
 }
@@ -466,6 +679,8 @@ pub struct ThreadOut {
 /// 这封邮件所在的整串会话，按时间从早到晚（只读本地库，不取正文）
 #[tauri::command]
 pub async fn thread_messages(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<ThreadOut> {
+    let s = settings::load(&ctx);
+    let cols = lite_cols(&s, now());
     let st = ctx.store.lock().unwrap();
     let (account_id, tid): (i64, i64) = st
         .conn
@@ -474,9 +689,9 @@ pub async fn thread_messages(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<ThreadOut
     let from = "FROM messages m JOIN folders f ON f.id = m.folder_id LEFT JOIN ai ON ai.msg_id = m.id";
     let mut stmt = st
         .conn
-        .prepare(&format!("SELECT {LITE_COLS}, m.msgid {from} WHERE (m.account_id = ?1 AND m.thread_id = ?2 AND ?2 != 0 AND {THREAD_LIVE}) OR m.id = ?3 ORDER BY m.date, m.id"))
+        .prepare(&format!("SELECT {cols}, m.msgid {from} WHERE (m.account_id = ?1 AND m.thread_id = ?2 AND ?2 != 0 AND {THREAD_LIVE}) OR m.id = ?3 ORDER BY m.date, m.id"))
         .map_err(e)?;
-    let rows: Vec<(MsgLite, String)> = stmt.query_map(params![account_id, tid, id], |r| Ok((lite_row(r)?, r.get(20)?))).map_err(e)?.filter_map(|x| x.ok()).collect();
+    let rows: Vec<(MsgLite, String)> = stmt.query_map(params![account_id, tid, id], |r| Ok((lite_row(r)?, r.get(21)?))).map_err(e)?.filter_map(|x| x.ok()).collect();
     // 同一封有几份副本时只留一份：点开的那封优先，其次收件箱、已发送、其他文件夹、归档、所有邮件
     let rank = |m: &MsgLite| if m.id == id { 0 } else { match m.role.as_str() { "inbox" => 1, "sent" => 2, "archive" => 4, "all" => 5, _ => 3 } };
     let mut items: Vec<MsgLite> = vec![];
@@ -534,9 +749,10 @@ pub struct CatCount {
 /// 当前列表（视图、账号）里每个 AI 分类有多少封、几封未读；页签和「整理」用
 #[tauri::command]
 pub async fn category_counts(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<Vec<CatCount>> {
+    let s = settings::load(&ctx);
     let local_all = bulk_local_all(&ctx);
     let q = ListQuery { filter: None, search: None, has_att: None, days: None, only_unread: None, include_ids: vec![], ..q };
-    let (base, args) = list_base(&q);
+    let (base, args) = list_base(&q, &s);
     let st = ctx.store.lock().unwrap();
     backfill_bulk(&st, local_all)?;
     let mut stmt = st
@@ -566,7 +782,7 @@ pub(crate) fn escape_like(s: &str) -> String {
 }
 
 /// 列表的 FROM … WHERE …（和参数）
-fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
+fn list_base(q: &ListQuery, s: &Settings) -> (String, Vec<rusqlite::types::Value>) {
     let mut wh: Vec<String> = vec!["m.moving = 0".into()];
     let mut args: Vec<rusqlite::types::Value> = vec![];
     let t = now();
@@ -619,7 +835,11 @@ fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
             "important" => wh.push("f.role NOT IN ('trash','junk','sent','drafts') AND (m.flagged = 1 OR ai.priority = 'high' OR ai.category = '询盘')".into()),
             "later" => wh.push(format!("m.later_until > {t}")),
             // AI 认的账单，加上用户自己建的「发票」文件夹里的
-            "followup" => wh.push(crate::assist::followup_where(t)),
+            "followup" => {
+                let fw = crate::assist::followup_where(t, s);
+                wh.push(fw.sql);
+                args.extend(fw.params);
+            }
             "bills" => wh.push("f.role NOT IN ('trash','junk','sent','drafts') AND (ai.category = '账单' OR f.name LIKE '%发票%' OR f.name LIKE '%invoice%')".into()),
             "sent" => wh.push("f.role = 'sent'".into()),
             "folder" => {
@@ -659,8 +879,12 @@ fn list_base(q: &ListQuery) -> (String, Vec<rusqlite::types::Value>) {
             wh.push("lower(m.from_addr) = lower(?)".into());
             args.push(f[5..].trim().to_string().into());
         }
-        // 「待办」：AI 判成待办的，加上有没做完的待办事项的
-        Some("cat:待办") => wh.push("(ai.category = '待办' OR EXISTS (SELECT 1 FROM todos t WHERE t.msg_id = m.id AND t.done = 0))".into()),
+        // 「待办」：AI 判成待办的，加上有有效且没做完的待办事项的
+        Some("cat:待办") => {
+            let active = crate::assist::todo_active_cond("t", s.ai_todo_expire_days, t);
+            let leaf = crate::assist::todo_leaf_cond("t");
+            wh.push(format!("(ai.category = '待办' OR EXISTS (SELECT 1 FROM todos t WHERE t.msg_id = m.id AND t.done = 0 AND {active} AND {leaf}))"));
+        }
         Some(f) if f.starts_with("cat:") => {
             let c = &f[4..];
             if CATEGORIES.contains(&c) {
@@ -683,8 +907,9 @@ const SHOWN: &str = "(m.id <= ? OR m.date <= IFNULL((SELECT MAX(date) FROM messa
 #[tauri::command]
 pub async fn view_ids(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<Vec<i64>> {
     let q = ListQuery { keep_id: None, ..q };
+    let s = settings::load(&ctx);
     let local_all = bulk_local_all(&ctx);
-    let (base, mut args) = list_base(&q);
+    let (base, mut args) = list_base(&q, &s);
     args.push(q.max_id.unwrap_or(i64::MAX).into());
     args.push(q.max_id.unwrap_or(i64::MAX).into());
     let st = ctx.store.lock().unwrap();
@@ -700,7 +925,8 @@ pub async fn view_ids(ctx: State<'_, Arc<Ctx>>, q: ListQuery) -> Res<Vec<i64>> {
 #[tauri::command]
 pub async fn mark_view_read(ctx: State<'_, Arc<Ctx>>, q: ListQuery, dry: Option<bool>) -> Res<Vec<i64>> {
     let q = ListQuery { keep_id: None, ..q };
-    let (base, args) = list_base(&q);
+    let s = settings::load(&ctx);
+    let (base, args) = list_base(&q, &s);
     let local_all = bulk_local_all(&ctx);
     let ids: Vec<i64> = {
         let st = ctx.store.lock().unwrap();
@@ -852,30 +1078,36 @@ pub async fn get_message(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<MsgFull> {
             _ => return Err(crate::i18n::t("下载邮件超时，请检查网络后重试", "Downloading the email timed out. Check your connection and try again.").into()),
         }
     }
+    let s = settings::load(&ctx);
+    let t = now();
+    let cols = lite_cols(&s, t);
+    let replied_sql = crate::assist::followup_replied_sql();
     let st = ctx.store.lock().unwrap();
     let mut full = st
         .conn
         .query_row(
-            &format!("SELECT {LITE_COLS}, m.cc_json, m.reply_to, m.msgid, m.refs, m.in_reply_to, m.body_text, m.body_html, m.att_json FROM messages m JOIN folders f ON f.id=m.folder_id LEFT JOIN ai ON ai.msg_id=m.id WHERE m.id=?"),
+            &format!("SELECT {cols}, m.cc_json, m.reply_to, m.msgid, m.refs, m.in_reply_to, m.body_text, m.body_html, m.att_json, m.followup_off, (CASE WHEN f.role='sent' THEN ({replied_sql}) ELSE 0 END) FROM messages m JOIN folders f ON f.id=m.folder_id LEFT JOIN ai ON ai.msg_id=m.id WHERE m.id=?"),
             [id],
             |r| {
                 let lite = lite_row(r)?;
-                let cc: String = r.get(20)?;
-                let atts: String = r.get(27)?;
+                let cc: String = r.get(21)?;
+                let atts: String = r.get(28)?;
                 Ok(MsgFull {
                     lite,
                     cc: serde_json::from_str(&cc).unwrap_or_default(),
-                    reply_to: r.get(21)?,
-                    msgid: r.get(22)?,
-                    refs: r.get(23)?,
-                    in_reply_to: r.get(24)?,
-                    text: r.get(25)?,
-                    html: r.get(26)?,
+                    reply_to: r.get(22)?,
+                    msgid: r.get(23)?,
+                    refs: r.get(24)?,
+                    in_reply_to: r.get(25)?,
+                    text: r.get(26)?,
+                    html: r.get(27)?,
                     atts: serde_json::from_str::<Vec<AttInfo>>(&atts).unwrap_or_default().into_iter().map(|mut a| { a.name = crate::mime::fix_att_name(&a.name, &a.mime); a }).collect(),
                     ai: None,
                     ai_pending: false,
                     todos: vec![],
                     code: String::new(),
+                    followup_off: r.get(29)?,
+                    followup_replied: r.get(30)?,
                 })
             },
         )
@@ -907,9 +1139,17 @@ pub async fn get_message(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<MsgFull> {
         })
         .optional()
         .map_err(e)?;
-    let mut q = st.conn.prepare(&format!("SELECT {TODO_COLS} FROM todos WHERE msg_id=? AND done<2 ORDER BY done, id")).map_err(e)?;
+    let active = crate::assist::todo_active_cond("", s.ai_todo_expire_days, t);
+    let mut q = st
+        .conn
+        .prepare(&format!(
+            "SELECT {TODO_COLS} FROM todos WHERE msg_id=? AND done<2 AND (done=1 OR {active} OR EXISTS(SELECT 1 FROM todos c WHERE c.parent_id=todos.id AND c.done<2 AND (c.done=1 OR {}))) ORDER BY done, parent_id IS NOT NULL, id",
+            crate::assist::todo_active_cond("c", s.ai_todo_expire_days, t)
+        ))
+        .map_err(e)?;
     full.todos = q.query_map([id], todo_row).map_err(e)?.filter_map(|x| x.ok()).collect();
     drop(q);
+    fill_child_counts(&st.conn, &mut full.todos).map_err(e)?;
     drop(st);
     if full.ai.is_none() && ai::should_auto(&ctx, id) {
         full.ai_pending = true;
@@ -1417,7 +1657,7 @@ async fn test_inner(a: &AccountIn, auth: Auth, graph: Option<(&reqwest::Client, 
         Auth::Password(p) => (p, false),
         Auth::Bearer(t) => (t, true),
     };
-    smtp::test(&smtp::SmtpCfg { host: a.smtp_host.clone(), port: a.smtp_port, tls: a.smtp_tls, username: user, password, oauth })
+    smtp::test(&smtp::SmtpCfg { account_id: None, host: a.smtp_host.clone(), port: a.smtp_port, tls: a.smtp_tls, username: user, password, oauth })
         .await
         .map(|_| None)
         .map_err(|x| x.to_string())
@@ -1454,17 +1694,110 @@ pub struct OAuthOut {
     email: String,
 }
 
-/// 打开浏览器登录，完成后返回票据（长期授权留在后端）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleOAuthOut {
+    client_id: String,
+    has_secret: bool,
+}
+
+/// 保存或清除用户自备（BYOC）的 Google OAuth 桌面客户端配置。Client ID 存设置，Client Secret 仅存系统凭据库
 #[tauri::command]
-pub async fn oauth_login(ctx: State<'_, Arc<Ctx>>, provider: String, hint: Option<String>) -> Res<OAuthOut> {
+pub async fn save_google_oauth(ctx: State<'_, Arc<Ctx>>, client_id: String, client_secret: Option<String>) -> Res<GoogleOAuthOut> {
+    let ctx_arc = ctx.inner().clone();
+    tokio::task::spawn_blocking(move || -> Res<GoogleOAuthOut> {
+        let _w = settings::write_lock();
+        let mut s = settings::load(&ctx_arc);
+        let raw_id = client_id.trim();
+        if raw_id.is_empty() {
+            s.google_oauth_client_id.clear();
+            settings::save(&ctx_arc, &s).map_err(e)?;
+            secret::delete(secret::GOOGLE_OAUTH_SECRET);
+            return Ok(GoogleOAuthOut { client_id: String::new(), has_secret: false });
+        }
+        let cid = oauth::validate_google_client_id(raw_id).map_err(e)?;
+        let new_sec = client_secret.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        if let Some(sec) = new_sec {
+            if sec.len() > 256 || sec.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(crate::i18n::t("客户端密钥格式不对（不能包含空格或换行）", "Invalid Client Secret format (must not contain spaces or line breaks)").into());
+            }
+            secret::set(secret::GOOGLE_OAUTH_SECRET, sec).map_err(e)?;
+        } else {
+            let same_cid = s.google_oauth_client_id == cid;
+            let has_old = same_cid && matches!(secret::read(secret::GOOGLE_OAUTH_SECRET), Ok(Some(v)) if !v.trim().is_empty());
+            if !has_old {
+                return Err(crate::i18n::t("请填写 Google 客户端密钥（Client Secret），Google 桌面应用换取令牌时需要它", "Enter your Google Client Secret (Google desktop OAuth clients require it when exchanging tokens)").into());
+            }
+        }
+        s.google_oauth_client_id = cid.clone();
+        settings::save(&ctx_arc, &s).map_err(e)?;
+        Ok(GoogleOAuthOut { client_id: cid, has_secret: true })
+    })
+    .await
+    .map_err(e)?
+}
+
+/// 读取用户已保存的 BYOC Google 客户端 (client_id, client_secret)
+async fn load_saved_google_oauth(ctx: &Ctx) -> Res<Option<(String, Option<String>)>> {
+    let cid = settings::load(ctx).google_oauth_client_id.trim().to_string();
+    if cid.is_empty() {
+        return Ok(None);
+    }
+    let cid = oauth::validate_google_client_id(&cid).map_err(e)?;
+    let cs = tokio::task::spawn_blocking(|| secret::read(secret::GOOGLE_OAUTH_SECRET))
+        .await
+        .map_err(e)?
+        .map_err(|err| tr!("暂时读不到系统里保存的 Google 客户端密钥：{err}", "Couldn't read the saved Google Client Secret from the system just now: {err}"))?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let Some(cs) = cs else {
+        return Err(crate::i18n::t("尚未保存 Google 客户端密钥，请先补填并保存自定义客户端配置", "No Google Client Secret is saved. Enter and save your custom Google client details first.").into());
+    };
+    Ok(Some((cid, Some(cs))))
+}
+
+/// 打开浏览器登录，完成后返回票据（长期授权留在后端）。
+/// `use_custom`（仅 Gmail）：Some(true) 用自备客户端 ID，Some(false) 强制用内置客户端，None 按已有账号绑定或可用性自动选
+#[tauri::command]
+pub async fn oauth_login(ctx: State<'_, Arc<Ctx>>, provider: String, hint: Option<String>, use_custom: Option<bool>, account_id: Option<i64>) -> Res<OAuthOut> {
     let what = format!("{provider} 一键登录");
-    let r = oauth_login_inner(ctx, provider, hint).await;
+    let r = oauth_login_inner(ctx, provider, hint, use_custom, account_id).await;
     applog_result(&what, &r);
     r
 }
 
-async fn oauth_login_inner(ctx: State<'_, Arc<Ctx>>, provider: String, hint: Option<String>) -> Res<OAuthOut> {
-    let (ticket, email) = oauth::authorize(&ctx.http, &provider, hint.as_deref().unwrap_or("").trim()).await.map_err(e)?;
+async fn oauth_login_inner(ctx: State<'_, Arc<Ctx>>, provider: String, hint: Option<String>, use_custom: Option<bool>, account_id: Option<i64>) -> Res<OAuthOut> {
+    let custom = if provider == "gmail" {
+        match use_custom {
+            Some(true) => {
+                let Some(pair) = load_saved_google_oauth(&ctx).await? else {
+                    return Err(crate::i18n::t("请先填写并保存你的 Google 客户端 ID 和密钥", "Enter and save your Google Client ID and Client Secret first").into());
+                };
+                Some(pair)
+            }
+            Some(false) => None,
+            None => {
+                let bound = if let Some(aid) = account_id {
+                    tokio::task::spawn_blocking(move || oauth::account_custom_client(aid))
+                        .await
+                        .map_err(e)?
+                        .map_err(|err| tr!("暂时读不到这个账号已保存的授权信息：{err}", "Couldn't read this account's saved authorization just now: {err}"))?
+                } else {
+                    None
+                };
+                if bound.is_some() {
+                    bound
+                } else if !oauth::available("gmail") {
+                    load_saved_google_oauth(&ctx).await?
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let (ticket, email) = oauth::authorize(&ctx.http, &provider, hint.as_deref().unwrap_or("").trim(), custom, account_id).await.map_err(e)?;
     Ok(OAuthOut { ticket, email })
 }
 
@@ -1563,7 +1896,8 @@ async fn add_account_inner(ctx: State<'_, Arc<Ctx>>, input: AccountIn) -> Res<i6
             .map_err(e)?;
         st.conn.last_insert_rowid()
     };
-    let stored = grant.as_ref().map(|g| g.refresh.as_str()).unwrap_or(&input.password);
+    let encoded_grant = grant.as_ref().map(oauth::encode_grant_refresh);
+    let stored = encoded_grant.as_deref().unwrap_or(&input.password);
     if let Err(x) = secret::set(&secret::account_key(id), stored) {
         ctx.store.lock().unwrap().conn.execute("DELETE FROM accounts WHERE id=?", [id]).ok();
         return Err(x.to_string());
@@ -1596,6 +1930,9 @@ pub struct AccountPatch {
     focus: Option<Vec<String>>,
     ai_level: Option<String>,
     history: Option<i64>,
+    proxy_mode: Option<String>,
+    proxy_addr: Option<String>,
+    notify_mode: Option<String>,
 }
 
 #[tauri::command]
@@ -1625,7 +1962,7 @@ pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPat
             .conn
             .query_row("SELECT imap_host, imap_port, username FROM accounts WHERE id=?", [id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u16, r.get(2)?)))
             .map_err(e)?;
-        match mailbox::connect(&host, port, &user, &Auth::Password(clean.clone())).await {
+        match mailbox::connect_for(Some(id), &host, port, &user, &Auth::Password(clean.clone())).await {
             Ok(mut s) => {
                 // 退出登录也限时：服务器登录成功后不理人的话，这里会一直卡着
                 let _ = tokio::time::timeout(Duration::from_secs(5), s.logout()).await;
@@ -1661,7 +1998,7 @@ pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPat
             return Err(crate::i18n::t("没有拿到 Gmail 权限，请重新登录，并在谷歌授权页勾上「读取、撰写、发送 Gmail 邮件」那一项。原来的登录没有动。", "Kojoo Mail didn't get access to Gmail. Please sign in again and tick the box for reading, composing and sending Gmail on Google's permission page. Your existing sign-in was left as it was.").into());
         }
         // 拿新令牌真连一次收信：服务器明确不认才拦（网络一时不通不拦，免得代理抽风时怎么都修不了）
-        match mailbox::connect(&host, port, &user, &Auth::Bearer(g.access.clone())).await {
+        match mailbox::connect_for(Some(id), &host, port, &user, &Auth::Bearer(g.access.clone())).await {
             Ok(mut s) => {
                 let _ = tokio::time::timeout(Duration::from_secs(5), s.logout()).await;
             }
@@ -1671,7 +2008,8 @@ pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPat
             Err(x) => crate::applog::warn(&format!("重新登录后试连收信没连上（按网络问题处理，照常保存）：{}", x.msg)),
         }
         let g = oauth::take(t).ok_or(crate::i18n::t("登录已过期，请重新登录", "The sign-in has expired. Please sign in again."))?;
-        secret::set(&secret::account_key(id), &g.refresh).map_err(e)?;
+        let stored = oauth::encode_grant_refresh(&g);
+        secret::set(&secret::account_key(id), &stored).map_err(e)?;
         ctx.store.lock().unwrap().conn.execute("UPDATE accounts SET auth='oauth' WHERE id=?", [id]).map_err(e)?;
         oauth::remember(id, g.access, g.expires);
         secret::bump_cred(id);
@@ -1679,44 +2017,94 @@ pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPat
             w.retry();
         }
     }
-    let st = ctx.store.lock().unwrap();
-    if let Some(v) = patch.display_name {
-        st.conn.execute("UPDATE accounts SET display_name=? WHERE id=?", params![v.trim(), id]).map_err(e)?;
-    }
-    if let Some(v) = patch.label {
-        st.conn.execute("UPDATE accounts SET label=? WHERE id=?", params![v.trim(), id]).map_err(e)?;
-    }
-    if let Some(v) = patch.color {
-        st.conn.execute("UPDATE accounts SET color=? WHERE id=?", params![v, id]).map_err(e)?;
-    }
-    if let Some(v) = patch.signature {
-        // 签名里能放图片了：给个总上限。它跟着每封信发出去，也跟着账号信息每次刷新传给界面，不能大（「插入图片」缩过的一张约几十 KB）
-        if v.len() > 400 * 1024 {
-            return Err(crate::i18n::t("签名太大了（图片加起来不能超过约 300 KB），请减少或缩小图片", "The signature is too large (images can add up to about 300 KB). Use fewer or smaller images.").into());
+    let mut proxy_changed = false;
+    let mut clear_acc_proxy_secret: Option<Option<String>> = None;
+    {
+        let st = ctx.store.lock().unwrap();
+        if let Some(v) = patch.display_name {
+            st.conn.execute("UPDATE accounts SET display_name=? WHERE id=?", params![v.trim(), id]).map_err(e)?;
         }
-        st.conn.execute("UPDATE accounts SET signature=? WHERE id=?", params![v, id]).map_err(e)?;
-    }
-    if let Some(v) = patch.ai_allowed {
-        st.conn.execute("UPDATE accounts SET ai_allowed=? WHERE id=?", params![v, id]).map_err(e)?;
-    }
-    if let Some(v) = patch.focus {
-        // 只收认识的分类，按固定顺序存，去重
-        let v: Vec<&str> = CATEGORIES.iter().copied().filter(|c| v.iter().any(|x| x == c)).collect();
-        st.conn.execute("UPDATE accounts SET focus=? WHERE id=?", params![serde_json::to_string(&v).map_err(e)?, id]).map_err(e)?;
-    }
-    if let Some(v) = patch.ai_level {
-        if v != "full" && v != "classify" {
-            return Err(crate::i18n::t("AI 处理方式不对", "Invalid AI mode").into());
+        if let Some(v) = patch.label {
+            st.conn.execute("UPDATE accounts SET label=? WHERE id=?", params![v.trim(), id]).map_err(e)?;
         }
-        st.conn.execute("UPDATE accounts SET ai_level=? WHERE id=?", params![v, id]).map_err(e)?;
-    }
-    if let Some(v) = patch.history {
-        if ![60, 180, 365, 0].contains(&v) {
-            return Err(crate::i18n::t("历史邮件范围不对", "Invalid history range").into());
+        if let Some(v) = patch.color {
+            st.conn.execute("UPDATE accounts SET color=? WHERE id=?", params![v, id]).map_err(e)?;
         }
-        st.conn.execute("UPDATE accounts SET history=? WHERE id=?", params![v, id]).map_err(e)?;
+        if let Some(v) = patch.signature {
+            // 签名里能放图片了：给个总上限。它跟着每封信发出去，也跟着账号信息每次刷新传给界面，不能大（「插入图片」缩过的一张约几十 KB）
+            if v.len() > 400 * 1024 {
+                return Err(crate::i18n::t("签名太大了（图片加起来不能超过约 300 KB），请减少或缩小图片", "The signature is too large (images can add up to about 300 KB). Use fewer or smaller images.").into());
+            }
+            st.conn.execute("UPDATE accounts SET signature=? WHERE id=?", params![v, id]).map_err(e)?;
+        }
+        if let Some(v) = patch.ai_allowed {
+            st.conn.execute("UPDATE accounts SET ai_allowed=? WHERE id=?", params![v, id]).map_err(e)?;
+        }
+        if let Some(v) = patch.focus {
+            // 只收认识的分类，按固定顺序存，去重
+            let v: Vec<&str> = CATEGORIES.iter().copied().filter(|c| v.iter().any(|x| x == c)).collect();
+            st.conn.execute("UPDATE accounts SET focus=? WHERE id=?", params![serde_json::to_string(&v).map_err(e)?, id]).map_err(e)?;
+        }
+        if let Some(v) = patch.ai_level {
+            if v != "full" && v != "classify" {
+                return Err(crate::i18n::t("AI 处理方式不对", "Invalid AI mode").into());
+            }
+            st.conn.execute("UPDATE accounts SET ai_level=? WHERE id=?", params![v, id]).map_err(e)?;
+        }
+        if let Some(v) = patch.history {
+            if ![60, 180, 365, 0].contains(&v) {
+                return Err(crate::i18n::t("历史邮件范围不对", "Invalid history range").into());
+            }
+            st.conn.execute("UPDATE accounts SET history=? WHERE id=?", params![v, id]).map_err(e)?;
+        }
+        if let Some(v) = patch.notify_mode {
+            if !["inherit", "all", "normal", "important", "none"].contains(&v.as_str()) {
+                return Err(crate::i18n::t("提醒方式不对", "Invalid notification mode").into());
+            }
+            st.conn.execute("UPDATE accounts SET notify_mode=? WHERE id=?", params![v, id]).map_err(e)?;
+        }
+        if patch.proxy_mode.is_some() || patch.proxy_addr.is_some() {
+            let (cur_mode, cur_addr): (String, String) = st
+                .conn
+                .query_row("SELECT proxy_mode, proxy_addr FROM accounts WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(e)?;
+            let next_mode = patch.proxy_mode.as_deref().unwrap_or(&cur_mode).to_string();
+            if !["global", "off", "custom"].contains(&next_mode.as_str()) {
+                return Err(crate::i18n::t("代理模式不对", "Invalid proxy mode").into());
+            }
+            let raw_addr = patch.proxy_addr.as_deref().unwrap_or(&cur_addr).trim().to_string();
+            let next_addr = if next_mode == "custom" {
+                match crate::net::clean_addr(&raw_addr) {
+                    Some(a) => a,
+                    None => {
+                        return Err(crate::i18n::t(
+                            "代理地址要写成 主机:端口，比如 127.0.0.1:7890（只支持 HTTP 代理，不支持 HTTPS / SOCKS，用户名和密码请填在下面单独的输入框）",
+                            "Enter the proxy as host:port, for example 127.0.0.1:7890 (HTTP proxies only — no HTTPS/SOCKS; put username and password in the separate fields below)",
+                        )
+                        .into());
+                    }
+                }
+            } else {
+                raw_addr
+            };
+            if next_mode != cur_mode || next_addr != cur_addr {
+                st.conn.execute("UPDATE accounts SET proxy_mode=?, proxy_addr=? WHERE id=?", params![next_mode, next_addr, id]).map_err(e)?;
+                proxy_changed = true;
+                // 更换代理服务器地址时清理旧代理凭据（仅清理不匹配新地址的旧凭据，避免竞态误删新保存的账密）
+                if !cur_addr.is_empty() && !cur_addr.eq_ignore_ascii_case(&next_addr) {
+                    clear_acc_proxy_secret = Some((next_mode == "custom").then_some(next_addr));
+                }
+            }
+        }
     }
-    drop(st);
+    if let Some(keep) = clear_acc_proxy_secret {
+        let key = secret::account_proxy_key(id);
+        let _ = tokio::task::spawn_blocking(move || delete_old_proxy_secret_if_stale(key, keep)).await;
+    }
+    if proxy_changed {
+        hydrate_proxy_auth(&ctx, Some(id));
+        reconnect_account_worker(&ctx, id);
+    }
     if patch.history.is_some() {
         if let Some(w) = ctx.workers.lock().unwrap().get(&id) {
             w.send(Op::History);
@@ -1727,17 +2115,137 @@ pub async fn update_account(ctx: State<'_, Arc<Ctx>>, id: i64, patch: AccountPat
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProxyAuthOut {
+    pub user: String,
+    pub has_pass: bool,
+}
+
+/// 保存或清除自定义代理的用户名与密码（仅存系统凭据库，绝不写进 SQLite / 设置 / 日志）。
+/// account_id = None 表示全局自定义代理，Some(id) 表示指定账号的自定义代理。
+/// expected_addr（保存时必传）必须与后端当前已保存的代理地址完全一致，彻底杜绝「地址保存失败后把新密码误绑到旧代理」。
+#[tauri::command]
+pub async fn save_proxy_auth(
+    ctx: State<'_, Arc<Ctx>>,
+    account_id: Option<i64>,
+    user: String,
+    password: Option<String>,
+    clear: Option<bool>,
+    expected_addr: Option<String>,
+) -> Res<ProxyAuthOut> {
+    let bound_addr: Option<String> = if let Some(aid) = account_id {
+        let row: Option<(String, String)> = ctx
+            .store
+            .lock()
+            .unwrap()
+            .conn
+            .query_row("SELECT proxy_mode, proxy_addr FROM accounts WHERE id=?", [aid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(e)?;
+        let Some((pm, pa)) = row else {
+            return Err(crate::i18n::t("账号不存在", "Account not found").into());
+        };
+        if pm == "custom" { crate::net::clean_addr(&pa) } else { None }
+    } else {
+        let s = settings::load(&ctx);
+        if s.proxy_mode == "custom" { crate::net::clean_addr(&s.proxy_addr) } else { None }
+    };
+    let key = match account_id {
+        Some(aid) => secret::account_proxy_key(aid),
+        None => secret::PROXY_AUTH_GLOBAL.to_string(),
+    };
+    let clean_user = user.trim().to_string();
+    let do_clear = clear == Some(true) || (clean_user.is_empty() && password.as_deref().unwrap_or("").is_empty());
+    let target_addr = if !do_clear {
+        let Some(addr) = bound_addr.as_deref() else {
+            return Err(crate::i18n::t("请先填写并保存有效的自定义代理地址（主机:端口）", "Enter and save a valid custom proxy address (host:port) first").into());
+        };
+        let Some(exp_clean) = expected_addr.as_deref().and_then(crate::net::clean_addr) else {
+            return Err(crate::i18n::t("保存代理认证时缺少有效的目标代理地址，请先保存代理地址", "Missing valid target proxy address; save the proxy address first").into());
+        };
+        if !exp_clean.eq_ignore_ascii_case(addr) {
+            return Err(crate::i18n::t("代理地址已发生变化或尚未保存，为防账密发错代理已拦截，请重新保存代理地址后再保存认证", "Proxy address changed or wasn't saved yet; blocked to avoid sending credentials to the wrong proxy. Save the proxy address again first").into());
+        }
+        if clean_user.is_empty() {
+            return Err(crate::i18n::t("请填写代理用户名", "Enter the proxy username").into());
+        }
+        if clean_user.chars().count() > 256 || clean_user.chars().any(|c| c.is_control() || c == ':') {
+            return Err(crate::i18n::t("代理用户名格式不对（不能包含冒号或换行）", "Invalid proxy username (must not contain ':' or control characters)").into());
+        }
+        if let Some(p) = &password {
+            if p.chars().count() > 512 || p.chars().any(char::is_control) {
+                return Err(crate::i18n::t("代理密码格式不对（不能包含换行或控制字符）", "Invalid proxy password (must not contain control characters)").into());
+            }
+        }
+        addr.to_string()
+    } else {
+        String::new()
+    };
+    if do_clear {
+        // 即使凭据库删除失败，也在本进程内存标成已清除并立刻清空运行中认证，绝不复发用户要求清除的账密
+        mark_proxy_key_cleared(&key, true);
+        if let Some(aid) = account_id {
+            if let Some(a) = &bound_addr {
+                crate::net::configure_account(aid, "custom", a, None);
+            }
+        } else if let Some(a) = &bound_addr {
+            crate::net::configure_with_auth("custom", a, None);
+        }
+    }
+    let key_for_task = key.clone();
+    let out = tokio::task::spawn_blocking(move || -> Res<ProxyAuthOut> {
+        if do_clear {
+            secret::delete_checked(&key_for_task).map_err(|err| tr!("清除代理认证信息失败：{err}", "Couldn't clear proxy credentials: {err}"))?;
+            return Ok(ProxyAuthOut { user: String::new(), has_pass: false });
+        }
+        let final_pass = match password {
+            Some(p) if !p.is_empty() => p,
+            _ => match secret::read(&key_for_task) {
+                Ok(Some(raw)) if !is_proxy_key_cleared(&key_for_task) => secret::decode_proxy_auth_for(&raw, &target_addr).map(|(_, p)| p).unwrap_or_default(),
+                Ok(_) => String::new(),
+                Err(err) => return Err(tr!("暂时读不到系统里保存的代理账密：{err}", "Couldn't read saved proxy credentials from the system: {err}")),
+            },
+        };
+        let encoded = secret::encode_proxy_auth(&clean_user, &final_pass, &target_addr);
+        secret::set(&key_for_task, &encoded).map_err(e)?;
+        mark_proxy_key_cleared(&key_for_task, false);
+        Ok(ProxyAuthOut { user: clean_user, has_pass: !final_pass.is_empty() })
+    })
+    .await
+    .map_err(e)??;
+
+    if let Some(aid) = account_id {
+        hydrate_proxy_auth(&ctx, Some(aid));
+        reconnect_account_worker(&ctx, aid);
+    } else {
+        settings::apply_global_proxy(&settings::load(&ctx));
+        reconnect_global_proxy_workers(&ctx);
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalOnly {
     drafts: i64,
     todos: i64,
+    done_todos: i64,
+}
+
+/// 统计删账号实际会永久清除的本地草稿与全部待办（含未完成主任务/过期隐藏项以及仍可查看编辑的已完成记录）
+pub(crate) fn account_local_only_db(conn: &rusqlite::Connection, id: i64) -> LocalOnly {
+    let n = |sql: &str| conn.query_row(sql, [id], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    LocalOnly {
+        drafts: n("SELECT COUNT(*) FROM drafts WHERE account_id=?"),
+        todos: n("SELECT COUNT(*) FROM todos WHERE account_id=? AND done=0"),
+        done_todos: n("SELECT COUNT(*) FROM todos WHERE account_id=? AND done=1"),
+    }
 }
 
 /// 这个账号只存在本机、删账号会跟着没掉的东西各有多少（草稿、还没办的待办）。删除前的确认框要如实说
 #[tauri::command]
 pub async fn account_local_only(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<LocalOnly> {
     let st = ctx.store.lock().unwrap();
-    let n = |sql: &str| st.conn.query_row(sql, [id], |r| r.get::<_, i64>(0)).unwrap_or(0);
-    Ok(LocalOnly { drafts: n("SELECT COUNT(*) FROM drafts WHERE account_id=?"), todos: n("SELECT COUNT(*) FROM todos WHERE account_id=? AND done=0") })
+    Ok(account_local_only_db(&st.conn, id))
 }
 
 #[tauri::command]
@@ -1755,6 +2263,11 @@ pub async fn remove_account(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<()> {
     st.conn.execute_batch("BEGIN").map_err(e)?;
     let r = (|| -> anyhow::Result<()> {
         st.delete_messages(&ids)?;
+        // 先解除归属在该账号主任务下的手动/跨账号子任务关联，防止留下孤儿 parent_id
+        st.conn.execute(
+            "UPDATE todos SET parent_id=NULL WHERE (account_id IS NULL OR account_id != ?1) AND parent_id IN (SELECT id FROM todos WHERE account_id = ?1)",
+            [id],
+        )?;
         st.conn.execute("DELETE FROM todos WHERE account_id=?", [id])?;
         st.conn.execute("DELETE FROM drafts WHERE account_id=?", [id])?;
         st.conn.execute("DELETE FROM accounts WHERE id=?", [id])?;
@@ -1770,6 +2283,8 @@ pub async fn remove_account(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<()> {
     }
     drop(st);
     secret::delete(&secret::account_key(id));
+    secret::delete(&secret::account_proxy_key(id));
+    crate::net::remove_account_proxy(id);
     oauth::forget(id);
     ctx.status.lock().unwrap().remove(&id);
     changed(&ctx);
@@ -2005,13 +2520,15 @@ async fn send_mail_inner(ctx: State<'_, Arc<Ctx>>, d: DraftIn) -> Res<()> {
     } else {
         None
     };
+    // 发信前确保该账号的代理配置与凭据已载入（含 Mac 钥匙串解锁后场景）
+    hydrate_proxy_auth(&ctx, Some(d.account_id));
     let raw = smtp::build(&out, &domain, graph_token.is_some()).map_err(e)?;
     if let Some(token) = graph_token {
-        match graph::send(&ctx.http, &token, &raw).await {
+        match graph::send_for(Some(d.account_id), &ctx.http, &token, &raw).await {
             Err(x) if graph::is_auth_fail(&x.to_string()) => {
                 oauth::forget(d.account_id);
                 let token = oauth::graph_token(&ctx.http, d.account_id).await.map_err(|x| x.msg)?;
-                graph::send(&ctx.http, &token, &raw).await.map_err(e)?;
+                graph::send_for(Some(d.account_id), &ctx.http, &token, &raw).await.map_err(e)?;
             }
             r => r.map_err(e)?,
         }
@@ -2021,7 +2538,7 @@ async fn send_mail_inner(ctx: State<'_, Arc<Ctx>>, d: DraftIn) -> Res<()> {
                 Auth::Password(p) => (p, false),
                 Auth::Bearer(t) => (t, true),
             };
-            let mut cfg = smtp::SmtpCfg { host, port, tls, username: user, password: pass, oauth };
+            let mut cfg = smtp::SmtpCfg { account_id: Some(d.account_id), host, port, tls, username: user, password: pass, oauth };
             match smtp::send(&cfg, &out, &raw).await {
                 Err(x) if oauth && smtp::is_auth_fail(&x.to_string()) => {
                     oauth::forget(d.account_id);
@@ -2865,90 +3382,413 @@ pub async fn invoice_project_item(ctx: State<'_, Arc<Ctx>>, project: i64, invoic
 
 // ---------------- 待办 ----------------
 
-#[tauri::command]
-pub async fn list_todos(ctx: State<'_, Arc<Ctx>>, filter: String) -> Res<Vec<TodoOut>> {
-    let st = ctx.store.lock().unwrap();
+/// 待办父子状态同步：当父任务还留着未删子任务且所有子任务均已完成时自动标父任务完成
+fn sync_parent_done_db(conn: &rusqlite::Connection, pid: i64, ts: i64) -> rusqlite::Result<()> {
+    let (total, open): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), IFNULL(SUM(done=0), 0) FROM todos WHERE parent_id=? AND done<2",
+        [pid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if total > 0 && open == 0 {
+        conn.execute("UPDATE todos SET done=1, done_at=? WHERE id=? AND done=0", params![ts, pid])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn list_todos_db(conn: &rusqlite::Connection, filter: &str, expire_days: i64, t: i64) -> rusqlite::Result<Vec<TodoOut>> {
     let end_today = chrono::Local::now().date_naive().and_hms_opt(23, 59, 59).and_then(|d| d.and_local_timezone(chrono::Local).single()).map(|d| d.timestamp()).unwrap_or(0);
     let end_week = end_today + 6 * 86400;
-    let wh = match filter.as_str() {
-        "today" => format!("done=0 AND due IS NOT NULL AND due <= {end_today}"),
-        "week" => format!("done=0 AND due IS NOT NULL AND due <= {end_week}"),
-        "done" => format!("done=1 AND done_at > {}", now() - 30 * 86400),
-        _ => format!("done=0 OR (done=1 AND done_at > {})", now() - 86400),
+    let active = crate::assist::todo_active_cond("", expire_days, t);
+    let active_c = crate::assist::todo_active_cond("c", expire_days, t);
+    // 有效叶子判定：无未完成且未过期的子任务即可作为独立任务展示（确保有截止日期/已编辑的主任务在无日期 AI 子任务自动过期后不会跟着消失）
+    let no_active_open_child = format!(
+        "NOT EXISTS (SELECT 1 FROM todos c WHERE c.parent_id = todos.id AND c.done = 0 AND {active_c})"
+    );
+    // 子任务有自己的截止日期时以自身为准；仅无独立截止日期的子任务才按主任务日期归入今天/本周
+    let wh = match filter {
+        "today" => format!(
+            "done=0 AND {active} AND {no_active_open_child} AND ((due IS NOT NULL AND due <= {end_today}) OR (due IS NULL AND parent_id IS NOT NULL AND EXISTS(SELECT 1 FROM todos p WHERE p.id=todos.parent_id AND p.done=0 AND p.due IS NOT NULL AND p.due <= {end_today})))"
+        ),
+        "week" => format!(
+            "done=0 AND {active} AND {no_active_open_child} AND ((due IS NOT NULL AND due <= {end_week}) OR (due IS NULL AND parent_id IS NOT NULL AND EXISTS(SELECT 1 FROM todos p WHERE p.id=todos.parent_id AND p.done=0 AND p.due IS NOT NULL AND p.due <= {end_week})))"
+        ),
+        "done" => format!("done=1 AND done_at > {}", t - 30 * 86400),
+        _ => format!(
+            "(done=0 AND {active} AND ({no_active_open_child} OR EXISTS (SELECT 1 FROM todos c WHERE c.parent_id = todos.id AND c.done = 0 AND {active_c}))) OR (done=1 AND done_at > {})",
+            t - 86400
+        ),
     };
-    let mut q = st.conn.prepare(&format!("SELECT {TODO_COLS} FROM todos WHERE {wh} ORDER BY done, CASE WHEN due IS NULL THEN 1 ELSE 0 END, due, id DESC LIMIT 500")).map_err(e)?;
-    let v = q.query_map([], todo_row).map_err(e)?.filter_map(|x| x.ok()).collect();
-    Ok(v)
+    let mut q = conn.prepare(&format!("SELECT {TODO_COLS} FROM todos WHERE {wh} ORDER BY done, CASE WHEN due IS NULL THEN 1 ELSE 0 END, due, id DESC LIMIT 500"))?;
+    let mut items: Vec<TodoOut> = q.query_map([], todo_row)?.filter_map(|x| x.ok()).collect();
+    let mut seen: std::collections::HashSet<i64> = items.iter().map(|x| x.id).collect();
+
+    // 1) 补齐命中的子任务对应的主任务（done 筛选下只补也已完成的主任务，避免未完成父容器出现在已完成列表）
+    let mut need_parents: Vec<i64> = items
+        .iter()
+        .filter_map(|x| x.parent_id)
+        .filter(|pid| !seen.contains(pid))
+        .collect();
+    need_parents.sort();
+    need_parents.dedup();
+    if !need_parents.is_empty() {
+        let p_cond = if filter == "done" { "done=1" } else { "done<2" };
+        let mut pq = conn.prepare(&format!("SELECT {TODO_COLS} FROM todos WHERE {p_cond} AND id IN (SELECT value FROM json_each(?))"))?;
+        let pj = serde_json::to_string(&need_parents).unwrap_or_else(|_| "[]".into());
+        for row in pq.query_map([pj], todo_row)?.filter_map(|x| x.ok()) {
+            if seen.insert(row.id) {
+                items.push(row);
+            }
+        }
+    }
+
+    // 2) 在「全部」视图里，补齐已展示主任务的其余有效子任务（含更早完成的同组子任务，确保进度 1/3 完整）
+    if filter != "today" && filter != "week" && filter != "done" {
+        let parent_ids: Vec<i64> = items.iter().filter(|x| x.parent_id.is_none()).map(|x| x.id).collect();
+        if !parent_ids.is_empty() {
+            let mut cq = conn.prepare(&format!(
+                "SELECT {TODO_COLS} FROM todos WHERE parent_id IN (SELECT value FROM json_each(?)) AND done<2 AND (done=1 OR {active}) ORDER BY done, id"
+            ))?;
+            let cj = serde_json::to_string(&parent_ids).unwrap_or_else(|_| "[]".into());
+            for row in cq.query_map([cj], todo_row)?.filter_map(|x| x.ok()) {
+                if seen.insert(row.id) {
+                    items.push(row);
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.done
+            .cmp(&b.done)
+            .then_with(|| a.due.is_none().cmp(&b.due.is_none()))
+            .then_with(|| a.due.cmp(&b.due))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    fill_child_counts(conn, &mut items)?;
+    Ok(items)
 }
 
 #[tauri::command]
-pub async fn todo_set(ctx: State<'_, Arc<Ctx>>, id: i64, done: Option<bool>, text: Option<String>, due: Option<i64>, clear_due: Option<bool>, priority: Option<String>) -> Res<()> {
+pub async fn list_todos(ctx: State<'_, Arc<Ctx>>, filter: String) -> Res<Vec<TodoOut>> {
+    let s = settings::load(&ctx);
     let st = ctx.store.lock().unwrap();
+    list_todos_db(&st.conn, &filter, s.ai_todo_expire_days, now()).map_err(e)
+}
+
+pub(crate) fn set_todo_db(
+    conn: &rusqlite::Connection,
+    id: i64,
+    done: Option<bool>,
+    text: Option<String>,
+    due: Option<i64>,
+    clear_due: Option<bool>,
+    priority: Option<String>,
+    parent_id: Option<i64>,
+    clear_parent: Option<bool>,
+    due_scope: Option<String>,
+) -> Res<()> {
+    let tx = conn.unchecked_transaction().map_err(e)?;
+    let Some((old_parent, old_done, old_msg_id)): Option<(Option<i64>, i64, Option<i64>)> = tx
+        .query_row("SELECT parent_id, done, msg_id FROM todos WHERE id=? AND done<2", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .map_err(e)?
+    else {
+        return Ok(());
+    };
+    let ts = now();
+    let mut cur_parent = old_parent;
+
+    if clear_parent == Some(true) {
+        tx.execute("UPDATE todos SET parent_id=NULL, edited=1 WHERE id=? AND done<2", [id]).map_err(e)?;
+        cur_parent = None;
+        if let Some(op) = old_parent {
+            sync_parent_done_db(&tx, op, ts).map_err(e)?;
+        }
+    } else if let Some(pid) = parent_id {
+        if pid == id {
+            return Err(crate::i18n::t("不能把自己设为自己的子任务", "A task cannot be its own subtask").into());
+        }
+        let has_children: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM todos WHERE parent_id=? AND done<2)", [id], |r| r.get(0)).map_err(e)?;
+        if has_children {
+            return Err(crate::i18n::t("已有子任务的主任务不能再嵌套到其他任务下", "A parent task with subtasks cannot be nested under another task").into());
+        }
+        let target: Option<(Option<i64>, Option<i64>)> = tx
+            .query_row("SELECT parent_id, msg_id FROM todos WHERE id=? AND done<2", [pid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(e)?;
+        match target {
+            None => return Err(crate::i18n::t("找不到指定的主任务", "Target parent task not found").into()),
+            Some((Some(_), _)) => return Err(crate::i18n::t("目标任务已经是子任务，最多支持两级任务", "Target task is already a subtask (max 2 levels)").into()),
+            Some((None, p_msg)) => {
+                if old_msg_id.is_some() && p_msg.is_some() && old_msg_id != p_msg {
+                    return Err(crate::i18n::t("不能把来自不同邮件的待办归到另一封邮件的主任务下", "Cannot move a to-do under a parent task from a different email").into());
+                }
+            }
+        }
+        tx.execute("UPDATE todos SET parent_id=?, edited=1 WHERE id=? AND done<2", params![pid, id]).map_err(e)?;
+        tx.execute("UPDATE todos SET edited=1 WHERE id=? AND done<2", [pid]).map_err(e)?;
+        cur_parent = Some(pid);
+        let will_be_open = match done {
+            Some(d) => !d,
+            None => old_done == 0,
+        };
+        if will_be_open {
+            tx.execute("UPDATE todos SET done=0, done_at=NULL WHERE id=? AND done=1", [pid]).map_err(e)?;
+        } else {
+            sync_parent_done_db(&tx, pid, ts).map_err(e)?;
+        }
+        if let Some(op) = old_parent.filter(|&op| op != pid) {
+            sync_parent_done_db(&tx, op, ts).map_err(e)?;
+        }
+    }
+
     if let Some(d) = done {
-        st.conn.execute("UPDATE todos SET done=?, done_at=? WHERE id=? AND done<2", params![d, if d { Some(now()) } else { None }, id]).map_err(e)?;
+        if d {
+            tx.execute("UPDATE todos SET done=1, done_at=? WHERE id=? AND done<2", params![ts, id]).map_err(e)?;
+            // 勾选主任务 → 连同其未完成子任务一起标完成
+            tx.execute("UPDATE todos SET done=1, done_at=? WHERE parent_id=? AND done=0", params![ts, id]).map_err(e)?;
+            // 勾选子任务 → 同组全部完成时自动标主任务完成
+            if let Some(pid) = cur_parent {
+                sync_parent_done_db(&tx, pid, ts).map_err(e)?;
+            }
+        } else {
+            // 重新打开已完成任务时一并标 edited=1，保护历史 AI 待办不被重新分析覆盖或过期清理
+            tx.execute("UPDATE todos SET done=0, done_at=NULL, edited=1 WHERE id=? AND done<2", [id]).map_err(e)?;
+            // 取消勾选子任务 → 若主任务已完成则自动重新打开
+            if let Some(pid) = cur_parent {
+                tx.execute("UPDATE todos SET done=0, done_at=NULL, edited=1 WHERE id=? AND done=1", [pid]).map_err(e)?;
+            }
+            // 取消勾选已完成的主任务 → 若其子任务此前全已完成，一并重新打开，避免出现「未完成但进度 3/3」
+            let (total_c, open_c): (i64, i64) = tx
+                .query_row("SELECT COUNT(*), IFNULL(SUM(done=0), 0) FROM todos WHERE parent_id=? AND done<2", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(e)?;
+            if total_c > 0 && open_c == 0 {
+                tx.execute("UPDATE todos SET done=0, done_at=NULL, edited=1 WHERE parent_id=? AND done=1", [id]).map_err(e)?;
+            }
+        }
     }
     if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-        st.conn.execute("UPDATE todos SET text=? WHERE id=? AND done<2", params![t.trim(), id]).map_err(e)?;
+        tx.execute("UPDATE todos SET text=?, edited=1 WHERE id=? AND done<2", params![t.trim(), id]).map_err(e)?;
     }
+    let cascade_due = due_scope.as_deref() == Some("all_open_children");
     if let Some(d) = due {
-        st.conn.execute("UPDATE todos SET due=? WHERE id=? AND done<2", params![d, id]).map_err(e)?;
+        tx.execute("UPDATE todos SET due=?, edited=1 WHERE id=? AND done<2", params![d, id]).map_err(e)?;
+        // 默认只修改主任务自身，保留子任务各自的独立截止日期；仅当用户明确确认后才批量同步未完成子任务
+        if cascade_due {
+            tx.execute("UPDATE todos SET due=?, edited=1 WHERE parent_id=? AND done=0", params![d, id]).map_err(e)?;
+        }
     }
     if clear_due == Some(true) {
-        st.conn.execute("UPDATE todos SET due=NULL WHERE id=? AND done<2", [id]).map_err(e)?;
+        tx.execute("UPDATE todos SET due=NULL, edited=1 WHERE id=? AND done<2", [id]).map_err(e)?;
+        if cascade_due {
+            tx.execute("UPDATE todos SET due=NULL, edited=1 WHERE parent_id=? AND done=0", [id]).map_err(e)?;
+        }
     }
     if let Some(p) = priority {
-        st.conn.execute("UPDATE todos SET priority=? WHERE id=? AND done<2", params![p, id]).map_err(e)?;
+        tx.execute("UPDATE todos SET priority=?, edited=1 WHERE id=? AND done<2", params![p, id]).map_err(e)?;
     }
-    drop(st);
+    tx.commit().map_err(e)?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoImpact {
+    pub total: i64,
+    pub done: i64,
+    pub open: i64,
+    pub open_with_due: i64,
+}
+
+/// 查询某个待办项关联的未删子任务真实影响范围（用于修改日期 / 勾选 / 重新打开前向用户展示完整确认）
+#[tauri::command]
+pub async fn todo_impact(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<TodoImpact> {
+    let st = ctx.store.lock().unwrap();
+    let (total, done, open, open_with_due): (i64, i64, i64, i64) = st
+        .conn
+        .query_row(
+            "SELECT COUNT(*), IFNULL(SUM(done=1), 0), IFNULL(SUM(done=0), 0), IFNULL(SUM(done=0 AND due IS NOT NULL), 0)
+             FROM todos WHERE parent_id=? AND done<2",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(e)?;
+    Ok(TodoImpact { total, done, open, open_with_due })
+}
+
+#[tauri::command]
+pub async fn todo_set(
+    ctx: State<'_, Arc<Ctx>>,
+    id: i64,
+    done: Option<bool>,
+    text: Option<String>,
+    due: Option<i64>,
+    clear_due: Option<bool>,
+    priority: Option<String>,
+    parent_id: Option<i64>,
+    clear_parent: Option<bool>,
+    due_scope: Option<String>,
+) -> Res<()> {
+    {
+        let st = ctx.store.lock().unwrap();
+        set_todo_db(&st.conn, id, done, text, due, clear_due, priority, parent_id, clear_parent, due_scope)?;
+    }
     changed(&ctx);
     Ok(())
 }
 
-#[tauri::command]
-pub async fn todo_add(ctx: State<'_, Arc<Ctx>>, text: String, due: Option<i64>, msg_id: Option<i64>) -> Res<i64> {
+pub(crate) fn add_todo_db(conn: &rusqlite::Connection, text: &str, due: Option<i64>, msg_id: Option<i64>, parent_id: Option<i64>) -> Res<i64> {
     let t = text.trim();
     if t.is_empty() {
         return Err(crate::i18n::t("待办内容不能为空", "The to-do can't be empty").into());
     }
-    let st = ctx.store.lock().unwrap();
-    let (acc, subj, from): (Option<i64>, String, String) = match msg_id {
-        Some(m) => st.conn.query_row("SELECT account_id, subject, CASE WHEN from_name='' THEN from_addr ELSE from_name END FROM messages WHERE id=?", [m], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap_or((None, String::new(), String::new())),
-        None => (None, String::new(), String::new()),
+    let tx = conn.unchecked_transaction().map_err(e)?;
+    let (resolved_parent, eff_msg, acc, subj, from) = if let Some(pid) = parent_id {
+        let Some((p_parent, p_msg, p_acc, p_subj, p_from)): Option<(Option<i64>, Option<i64>, Option<i64>, String, String)> = tx
+            .query_row("SELECT parent_id, msg_id, account_id, src_subject, src_from FROM todos WHERE id=? AND done<2", [pid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()
+            .map_err(e)?
+        else {
+            return Err(crate::i18n::t("找不到指定的主任务", "Parent task not found").into());
+        };
+        // 若传入的是子任务，自动归到其顶级主任务下（保持最多两级）
+        let top_pid = if let Some(gp) = p_parent {
+            let gp_ok: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM todos WHERE id=? AND done<2 AND parent_id IS NULL)", [gp], |r| r.get(0)).map_err(e)?;
+            if !gp_ok {
+                return Err(crate::i18n::t("找不到指定的主任务", "Parent task not found").into());
+            }
+            gp
+        } else {
+            pid
+        };
+        // 给主任务加了手动子任务 → 标记主任务已人工整理（edited=1，防重新分析删掉），若已完成则自动重新打开
+        tx.execute("UPDATE todos SET done=0, done_at=NULL, edited=1 WHERE id=? AND done=1", [top_pid]).map_err(e)?;
+        tx.execute("UPDATE todos SET edited=1 WHERE id=? AND done=0", [top_pid]).map_err(e)?;
+        (Some(top_pid), p_msg.or(msg_id), p_acc, p_subj, p_from)
+    } else {
+        let (acc, subj, from): (Option<i64>, String, String) = match msg_id {
+            Some(m) => tx
+                .query_row("SELECT account_id, subject, CASE WHEN from_name='' THEN from_addr ELSE from_name END FROM messages WHERE id=?", [m], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap_or((None, String::new(), String::new())),
+            None => (None, String::new(), String::new()),
+        };
+        (None, msg_id, acc, subj, from)
     };
-    st.conn
-        .execute("INSERT INTO todos(msg_id, account_id, text, due, source, src_subject, src_from, created) VALUES(?,?,?,?, 'manual', ?, ?, ?)", params![msg_id, acc, t, due, subj, from, now()])
-        .map_err(e)?;
-    let id = st.conn.last_insert_rowid();
-    drop(st);
+    tx.execute(
+        "INSERT INTO todos(msg_id, account_id, text, due, priority, source, src_subject, src_from, created, parent_id) VALUES(?,?,?,?, 'normal', 'manual', ?, ?, ?, ?)",
+        params![eff_msg, acc, t, due, subj, from, now(), resolved_parent],
+    )
+    .map_err(e)?;
+    let id = tx.last_insert_rowid();
+    tx.commit().map_err(e)?;
+    Ok(id)
+}
+
+#[tauri::command]
+pub async fn todo_add(ctx: State<'_, Arc<Ctx>>, text: String, due: Option<i64>, msg_id: Option<i64>, parent_id: Option<i64>) -> Res<i64> {
+    let id = {
+        let st = ctx.store.lock().unwrap();
+        add_todo_db(&st.conn, &text, due, msg_id, parent_id)?
+    };
     changed(&ctx);
     Ok(id)
 }
 
-/// 一键清除待办。scope：done 已完成的 | ai AI 自动生成、还没办的 | all 全部。返回清掉几条。
+/// 一键清除待办。scope：done 已完成的 | ai AI 自动生成、还没办的 | stale 过期的 AI 待办 | all 全部。返回清掉几条。
 /// AI 从邮件里提取的那些不真删，留一个看不见的记号（done=2），这封信再被分析时不会又冒出来；手动加的真删
 #[tauri::command]
 pub async fn todo_clear(ctx: State<'_, Arc<Ctx>>, scope: String) -> Res<usize> {
+    let expire_days = settings::load(&ctx).ai_todo_expire_days;
     let n = {
         let st = ctx.store.lock().unwrap();
-        clear_todos(&st.conn, &scope).map_err(e)?.ok_or(crate::i18n::t("不认识的清除范围", "Unknown scope"))?
+        clear_todos(&st.conn, &scope, expire_days).map_err(e)?.ok_or(crate::i18n::t("不认识的清除范围", "Unknown scope"))?
     };
     changed(&ctx);
     Ok(n)
 }
 
-/// 清除待办的数据库部分（两句在一个事务里）。范围不认识返回 None
-pub(crate) fn clear_todos(conn: &rusqlite::Connection, scope: &str) -> rusqlite::Result<Option<usize>> {
+/// 清除待办的数据库部分（在一个事务里）。范围不认识返回 None。
+/// stale 口径与自动过期完全一致：仅清理未经人工编辑、无截止日期且超过设定天数的 AI 待办；设为永不过期（0）时不清理。
+pub(crate) fn clear_todos(conn: &rusqlite::Connection, scope: &str, expire_days: i64) -> rusqlite::Result<Option<usize>> {
+    let ts = now();
     let wh = match scope {
-        "done" => "done=1",
-        "ai" => "done=0 AND source='ai'",
-        "all" => "done<2",
+        "done" => "done=1".to_string(),
+        "ai" => "done=0 AND source='ai'".to_string(),
+        "stale" => {
+            if expire_days <= 0 {
+                return Ok(Some(0));
+            }
+            let undated_cutoff = ts.saturating_sub(expire_days.saturating_mul(86400));
+            format!(
+                "done=0 AND source='ai' AND edited=0 AND due IS NULL AND created < {undated_cutoff}
+                 AND NOT EXISTS (SELECT 1 FROM todos c WHERE c.parent_id = todos.id AND c.done = 0 AND NOT (c.source = 'ai' AND c.edited = 0 AND c.due IS NULL AND c.created < {undated_cutoff}))"
+            )
+        }
+        "all" => "done<2".to_string(),
         _ => return Ok(None),
     };
     let tx = conn.unchecked_transaction()?;
-    let a = tx.execute(&format!("UPDATE todos SET done=2, done_at=?1 WHERE {wh} AND source='ai' AND msg_id IS NOT NULL"), [now()])?;
+    // 先记录本次将被清理的子任务对应的主任务 ID，避免后续误清与本次无关的历史空主任务
+    let touched_parents: Vec<i64> = if matches!(scope, "ai" | "stale") {
+        let mut pq = tx.prepare(&format!("SELECT DISTINCT parent_id FROM todos WHERE parent_id IS NOT NULL AND {wh}"))?;
+        let v = pq.query_map([], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
+        v
+    } else {
+        Vec::new()
+    };
+    let a = tx.execute(&format!("UPDATE todos SET done=2, done_at=?1 WHERE {wh} AND source='ai' AND msg_id IS NOT NULL"), [ts])?;
     let b = tx.execute(&format!("DELETE FROM todos WHERE {wh}"), [])?;
+    // 仅对本次实际清掉了子任务且自身也满足清理条件（stale 时同样要求无截止日、未编辑、超过过期天数）的空 AI 父容器连带收起
+    let c = if !touched_parents.is_empty() {
+        let pj = serde_json::to_string(&touched_parents).unwrap_or_else(|_| "[]".into());
+        let stale_extra = if scope == "stale" {
+            let undated_cutoff = ts.saturating_sub(expire_days.saturating_mul(86400));
+            format!("AND due IS NULL AND created < {undated_cutoff}")
+        } else {
+            String::new()
+        };
+        tx.execute(
+            &format!(
+                "UPDATE todos SET done=2, done_at=?1
+                 WHERE id IN (SELECT value FROM json_each(?2))
+                   AND done=0 AND source='ai' AND edited=0 AND msg_id IS NOT NULL AND parent_id IS NULL {stale_extra}
+                   AND NOT EXISTS (SELECT 1 FROM todos ch WHERE ch.parent_id = todos.id AND ch.done < 2)"
+            ),
+            params![ts, pj],
+        )?
+    } else {
+        0
+    };
+    // 保留下来的子任务（如用户在 AI 主任务下手动添加的子任务）若其主任务已被软删，解除归属恢复为独立任务
+    tx.execute("UPDATE todos SET parent_id=NULL WHERE done<2 AND parent_id IN (SELECT id FROM todos WHERE done=2)", [])?;
     tx.commit()?;
-    Ok(Some(a + b))
+    Ok(Some(a + b + c))
+}
+
+pub(crate) fn delete_todo_db(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<()> {
+    let ts = now();
+    let tx = conn.unchecked_transaction()?;
+    let parent_id: Option<i64> = tx
+        .query_row("SELECT parent_id FROM todos WHERE id=?", [id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    // 删除主任务时，连带删除/软删其所有子任务，避免孤儿残留
+    tx.execute("UPDATE todos SET done=2, done_at=?1 WHERE parent_id=?2 AND done<2 AND source='ai' AND msg_id IS NOT NULL", params![ts, id])?;
+    tx.execute("DELETE FROM todos WHERE parent_id=? AND done<2", [id])?;
+    let n = tx.execute("UPDATE todos SET done=2, done_at=?1 WHERE id=?2 AND source='ai' AND msg_id IS NOT NULL", params![ts, id])?;
+    if n == 0 {
+        tx.execute("DELETE FROM todos WHERE id=?", [id])?;
+    }
+    // 来源邮件已经不在了的记号没有意义
+    tx.execute("DELETE FROM todos WHERE done=2 AND msg_id IS NULL", [])?;
+    // 删除子任务后，若父任务剩余子任务全已完成则自动完成父任务
+    if let Some(pid) = parent_id {
+        sync_parent_done_db(&tx, pid, ts)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -2956,15 +3796,7 @@ pub async fn todo_delete(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<()> {
     // AI 提取的待办删除时留一个看不见的记号（done=2），这封信再被分析时就不会把它重新提取出来；手动加的照旧真删
     {
         let st = ctx.store.lock().unwrap();
-        let n = st
-            .conn
-            .execute("UPDATE todos SET done=2, done_at=?1 WHERE id=?2 AND source='ai' AND msg_id IS NOT NULL", rusqlite::params![now(), id])
-            .map_err(e)?;
-        if n == 0 {
-            st.conn.execute("DELETE FROM todos WHERE id=?", [id]).map_err(e)?;
-        }
-        // 来源邮件已经不在了的记号没有意义
-        st.conn.execute("DELETE FROM todos WHERE done=2 AND msg_id IS NULL", []).map_err(e)?;
+        delete_todo_db(&st.conn, id).map_err(e)?;
     }
     changed(&ctx);
     Ok(())
@@ -3178,6 +4010,8 @@ pub async fn save_settings(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, s: S
         let _w = settings::write_lock();
         let old = settings::load(&ctx);
         let mut s = s;
+        // 自备 Google OAuth 客户端 ID 仅由 save_google_oauth 维护，普通设置保存不覆盖，防止和凭据库里的 Secret 错位
+        s.google_oauth_client_id = old.google_oauth_client_id.clone();
         settings::normalize_ai(&mut s);
         ai::keep_key_origins(&old.ai_services, &mut s.ai_services);
         settings::save(&ctx, &s).map_err(e)?;
@@ -3191,20 +4025,20 @@ pub async fn save_settings(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, s: S
         crate::mcp_bridge::stop();
     }
     if old.proxy_mode != saved.proxy_mode || old.proxy_addr != saved.proxy_addr {
-        let offline_ids: Vec<i64> = ctx
-            .status
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, st)| st.state == "offline")
-            .map(|(id, _)| *id)
-            .collect();
-        let workers = ctx.workers.lock().unwrap();
-        for id in offline_ids {
-            if let Some(w) = workers.get(&id) {
-                w.retry();
-            }
+        // 全局代理换了服务器地址：仅清理不匹配新地址的旧凭据，避免异步清理误删新地址的账密
+        if !old.proxy_addr.is_empty() && !old.proxy_addr.eq_ignore_ascii_case(&saved.proxy_addr) {
+            let keep = (saved.proxy_mode == "custom").then(|| saved.proxy_addr.clone());
+            let _ = tokio::task::spawn_blocking(move || delete_old_proxy_secret_if_stale(secret::PROXY_AUTH_GLOBAL.into(), keep)).await;
+            settings::apply_global_proxy(&saved);
         }
+        reconnect_global_proxy_workers(&ctx);
+    }
+    if old.ai_todo_expire_days != saved.ai_todo_expire_days
+        || old.followup_days != saved.followup_days
+        || old.followup_skip_forward != saved.followup_skip_forward
+        || old.followup_ignore != saved.followup_ignore
+    {
+        changed(&ctx);
     }
     if old.language != saved.language {
         if let Some(items) = tauri::Manager::try_state::<crate::TrayItems>(&app) {
@@ -3365,13 +4199,38 @@ pub async fn export_diagnostics(ctx: State<'_, Arc<Ctx>>) -> Res<String> {
     let _ = writeln!(out, "
 == 最近日志 ==
 {}", crate::applog::tail(800));
-    // 邮箱地址只留前两个字符
+    // 先抹掉旧日志可能残留的代理凭据（含 ! / @ 等特殊字符），再对邮箱打码，最后抹掉全部已知密钥与密钥格式字串
+    let mut keys: Vec<String> = s.ai_services.iter().filter_map(|x| secret::get(&secret::ai_key_name(&x.id))).collect();
+    if let Some((_, p, _)) = secret::get(secret::PROXY_AUTH_GLOBAL).and_then(|r| secret::decode_proxy_auth(&r)) {
+        if !p.is_empty() {
+            keys.push(p);
+        }
+    }
+    let acc_ids: Vec<i64> = ctx
+        .store
+        .lock()
+        .unwrap()
+        .conn
+        .prepare("SELECT id FROM accounts")
+        .and_then(|mut q| Ok(q.query_map([], |r| r.get(0))?.filter_map(|x| x.ok()).collect()))
+        .unwrap_or_default();
+    for aid in acc_ids {
+        if let Some((_, p, _)) = secret::get(&secret::account_proxy_key(aid)).and_then(|r| secret::decode_proxy_auth(&r)) {
+            if !p.is_empty() {
+                keys.push(p);
+            }
+        }
+    }
+    let out = sanitize_diagnostics_text(&out, &keys);
+    save_to_downloads(&format!("KojooMail-{}-{}.txt", crate::i18n::t("诊断", "diagnostics"), chrono::Local::now().format("%Y%m%d-%H%M%S")), out.as_bytes())
+}
+
+/// 导出诊断文件脱敏流水线：代理凭据脱敏（先于邮箱打码，覆盖含 ! 等特殊字符的旧版日志）→ 邮箱局部打码 → 密钥脱敏
+pub(crate) fn sanitize_diagnostics_text(raw: &str, keys: &[String]) -> String {
+    let out = crate::net::scrub_url_creds(raw);
     let re = regex::Regex::new(r"([A-Za-z0-9._%+-]{1,2})[A-Za-z0-9._%+-]*@").unwrap();
     let out = re.replace_all(&out, "$1***@").into_owned();
-    // 密钥：现在各家存着的那几把、密钥样子的字串都抹掉（日志里可能有老版本没抹就记下的服务商原话）
-    let keys: Vec<String> = s.ai_services.iter().filter_map(|x| secret::get(&secret::ai_key_name(&x.id))).collect();
-    let out = ai::scrub(&out, &keys);
-    save_to_downloads(&format!("KojooMail-{}-{}.txt", crate::i18n::t("诊断", "diagnostics"), chrono::Local::now().format("%Y%m%d-%H%M%S")), out.as_bytes())
+    ai::scrub(&out, keys)
 }
 
 #[tauri::command]
@@ -3518,7 +4377,7 @@ mod search_att_tests {
             )
             .unwrap();
         let run = |q: &ListQuery| -> Vec<i64> {
-            let (base, args) = list_base(q);
+            let (base, args) = list_base(q, &Settings::default());
             let mut stmt = st.conn.prepare(&format!("SELECT m.id {base} ORDER BY m.id")).unwrap();
             stmt.query_map(params_from_iter(args.iter()), |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
         };
@@ -3547,6 +4406,153 @@ mod search_att_tests {
         let mut q = empty_q("合同");
         q.include_ids = vec![3];
         assert_eq!(run(&q), vec![1, 3]);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn todo_parent_subtask_lifecycle_and_stale_clear() {
+        let dir = std::env::temp_dir().join(format!("kjm-todo-tree-{}", now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::Store::open(&dir).unwrap();
+        let c = &st.conn;
+        let t = now();
+        c.execute("INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(1,'a@ex.com','a','h',993,'h',465,?)", [t]).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(1,1,'INBOX','INBOX','inbox')", []).unwrap();
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,from_addr,subject,date) VALUES(10,1,1,1,'boss@ex.com','Q4计划',?)", [t]).unwrap();
+
+        // 创建主任务 + 两条子任务
+        let p = add_todo_db(c, "完成 Q4 计划", None, Some(10), None).unwrap();
+        let c1 = add_todo_db(c, "准备预算表", None, None, Some(p)).unwrap();
+        let c2 = add_todo_db(c, "发评审邮件", None, None, Some(c1)).unwrap(); // 传入子任务自动归到顶级主任务
+        let c2_pid: Option<i64> = c.query_row("SELECT parent_id FROM todos WHERE id=?", [c2], |r| r.get(0)).unwrap();
+        let c2_msg: Option<i64> = c.query_row("SELECT msg_id FROM todos WHERE id=?", [c2], |r| r.get(0)).unwrap();
+        assert_eq!(c2_pid, Some(p), "最多两级，应归到顶级主任务");
+        assert_eq!(c2_msg, Some(10), "子任务应继承主任务来源邮件");
+
+        // 叶子待办计数只算 2 个子任务，不算父容器
+        let leaf_cnt: i64 = c.query_row(&format!("SELECT COUNT(*) FROM todos WHERE done=0 AND {}", crate::assist::todo_leaf_cond("")), [], |r| r.get(0)).unwrap();
+        assert_eq!(leaf_cnt, 2);
+
+        // 勾掉两条子任务 -> 主任务自动完成
+        set_todo_db(c, c1, Some(true), None, None, None, None, None, None, None).unwrap();
+        let p_done: bool = c.query_row("SELECT done FROM todos WHERE id=?", [p], |r| r.get(0)).unwrap();
+        assert!(!p_done);
+        set_todo_db(c, c2, Some(true), None, None, None, None, None, None, None).unwrap();
+        let p_done: bool = c.query_row("SELECT done FROM todos WHERE id=?", [p], |r| r.get(0)).unwrap();
+        assert!(p_done, "所有子任务完成后主任务应自动完成");
+
+        // 取消勾选一条子任务 -> 主任务自动重新打开
+        set_todo_db(c, c2, Some(false), None, None, None, None, None, None, None).unwrap();
+        let p_done: bool = c.query_row("SELECT done FROM todos WHERE id=?", [p], |r| r.get(0)).unwrap();
+        assert!(!p_done, "子任务取消完成后主任务应自动重新打开");
+
+        // 禁止把已有子任务的主任务挂到别的任务下
+        let standalone = add_todo_db(c, "独立任务", None, None, None).unwrap();
+        assert!(set_todo_db(c, p, None, None, None, None, None, Some(standalone), None, None).is_err());
+        // 可以把独立任务移入主任务，再移出
+        set_todo_db(c, standalone, None, None, None, None, None, Some(p), None, None).unwrap();
+        assert_eq!(c.query_row("SELECT parent_id FROM todos WHERE id=?", [standalone], |r| r.get::<_, Option<i64>>(0)).unwrap(), Some(p));
+        set_todo_db(c, standalone, None, None, None, None, None, None, Some(true), None).unwrap();
+        assert_eq!(c.query_row("SELECT parent_id FROM todos WHERE id=?", [standalone], |r| r.get::<_, Option<i64>>(0)).unwrap(), None);
+
+        // 禁止跨邮件归属（另一封邮件的待办不能挂到这封邮件的主任务下）
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,from_addr,subject,date) VALUES(11,1,1,2,'b@ex.com','另一封',?)", [t]).unwrap();
+        let other_mail_todo = add_todo_db(c, "另一封邮件待办", None, Some(11), None).unwrap();
+        assert!(set_todo_db(c, other_mail_todo, None, None, None, None, None, Some(p), None, None).is_err());
+
+        // 筛选视图（today）下主任务仍携带数据库里的真实子任务总数 child_total，且有独立日期的子任务不被主任务日期提前拉进今日
+        let today_due = chrono::Local::now().date_naive().and_hms_opt(18, 0, 0).unwrap().and_local_timezone(chrono::Local).single().unwrap().timestamp();
+        let next_week_due = today_due + 10 * 86400;
+        let tomorrow_due = today_due + 86400;
+        set_todo_db(c, c1, Some(false), None, Some(today_due), None, None, None, None, None).unwrap();
+        set_todo_db(c, c2, Some(false), None, Some(next_week_due), None, None, None, None, None).unwrap();
+        // 默认修改主任务日期（due_scope=None）绝不静默覆盖子任务独立日期
+        set_todo_db(c, p, None, None, Some(today_due), None, None, None, None, None).unwrap();
+        assert_eq!(c.query_row("SELECT due FROM todos WHERE id=?", [c2], |r| r.get::<_, Option<i64>>(0)).unwrap(), Some(next_week_due), "默认改主任务日期不得覆盖子任务独立日期");
+        let today_items = list_todos_db(c, "today", 14, t).unwrap();
+        let p_row = today_items.iter().find(|x| x.id == p).expect("主任务应在今日视图中携带真实总数");
+        assert_eq!((p_row.child_total, p_row.child_done), (2, 0));
+        assert!(!today_items.iter().any(|x| x.id == c2), "下周到期的子任务不应因为主任务今天到期而出现在今日视图");
+        // 显式确认 due_scope="all_open_children" 时才批量同步未完成子任务日期
+        set_todo_db(c, p, None, None, Some(tomorrow_due), None, None, None, None, Some("all_open_children".into())).unwrap();
+        assert_eq!(c.query_row("SELECT due FROM todos WHERE id=?", [c2], |r| r.get::<_, Option<i64>>(0)).unwrap(), Some(tomorrow_due));
+
+        // 删除主任务时级联清理子任务
+        delete_todo_db(c, p).unwrap();
+        let left: i64 = c.query_row("SELECT COUNT(*) FROM todos WHERE id IN (?,?,?)", params![p, c1, c2], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+
+        // stale 一键清除：永不过期（0）时清 0 条；启用时仅清未编辑且无截止日超期的 AI 待办，绝不删带截止日的逾期任务或用户改过的任务
+        c.execute("INSERT INTO todos(id,msg_id,text,source,due,created,done,edited) VALUES(101,10,'旧无期AI','ai',NULL,?,0,0)", [t - 20 * 86400]).unwrap();
+        c.execute("INSERT INTO todos(id,msg_id,text,source,due,created,done,edited) VALUES(102,10,'新无期AI','ai',NULL,?,0,0)", [t - 3 * 86400]).unwrap();
+        c.execute("INSERT INTO todos(id,msg_id,text,source,due,created,done,edited) VALUES(103,10,'过期10天有截止AI','ai',?,?,0,0)", params![t - 10 * 86400, t - 15 * 86400]).unwrap();
+        c.execute("INSERT INTO todos(id,msg_id,text,source,due,created,done,edited) VALUES(104,10,'用户改过的旧无期AI','ai',NULL,?,0,1)", [t - 20 * 86400]).unwrap();
+        assert_eq!(clear_todos(c, "stale", 0).unwrap(), Some(0), "永不过期模式下绝不清除");
+        let cleared = clear_todos(c, "stale", 14).unwrap().unwrap();
+        assert_eq!(cleared, 1, "只应清除 101，保留带截止日的 103 和已编辑的 104");
+        let visible: Vec<i64> = list_todos_db(c, "all", 14, t).unwrap().into_iter().map(|x| x.id).collect();
+        assert!(visible.contains(&standalone) && visible.contains(&102) && visible.contains(&103) && visible.contains(&104));
+        assert!(!visible.contains(&101));
+
+        // 清除 AI 任务时，挂在 AI 主任务下的手动子任务必须解除归属恢复为独立任务（不留孤儿 parent_id）
+        c.execute("INSERT INTO todos(id,msg_id,text,source,created,done,edited) VALUES(200,10,'AI父任务','ai',?,0,0)", [t]).unwrap();
+        let manual_child = add_todo_db(c, "手动子任务", None, None, Some(200)).unwrap();
+        assert_eq!(clear_todos(c, "ai", 14).unwrap().unwrap() > 0, true);
+        let orphan_pid: Option<i64> = c.query_row("SELECT parent_id FROM todos WHERE id=?", [manual_child], |r| r.get(0)).unwrap();
+        assert_eq!(orphan_pid, None, "AI 主任务被清除后，手动子任务应自动升为独立任务");
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_fixes_account_local_only_dated_parent_and_stale_clear() {
+        let dir = std::env::temp_dir().join(format!("kjm-todo-r1-{}", now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::Store::open(&dir).unwrap();
+        let c = &st.conn;
+        let t = now();
+        c.execute("INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(1,'a@ex.com','a','h',993,'h',465,?)", [t]).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(1,1,'INBOX','INBOX','inbox')", []).unwrap();
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,from_addr,subject,date) VALUES(10,1,1,1,'boss@ex.com','任务',?)", [t]).unwrap();
+
+        // 1) account_local_only_db 必须如实统计全部会被删掉的未完成待办（含主任务与旧无期 AI 待办）
+        c.execute("INSERT INTO todos(id,account_id,msg_id,text,source,due,created,done,edited) VALUES(300,1,10,'有截止日期的主任务','ai',?,?,0,0)", params![t + 86400, t - 20 * 86400]).unwrap();
+        // 挂在主任务 300 下的两条子任务：一条是超过 14 天的无期 AI 子任务，一条是手动无账号子任务（account_id=NULL）
+        c.execute("INSERT INTO todos(id,account_id,msg_id,parent_id,text,source,due,created,done,edited) VALUES(301,1,10,300,'旧无期AI子任务','ai',NULL,?,0,0)", [t - 20 * 86400]).unwrap();
+        c.execute("INSERT INTO todos(id,account_id,msg_id,parent_id,text,source,due,created,done,edited) VALUES(302,NULL,NULL,300,'跨账号手动子任务','manual',NULL,?,0,1)", [t]).unwrap();
+        // 另一个无关的新鲜/带日期的空 AI 主任务（已完成一条子任务，无未完成子任务）
+        c.execute("INSERT INTO todos(id,account_id,msg_id,text,source,due,created,done,edited) VALUES(400,1,10,'新鲜空AI父任务','ai',?,?,0,0)", params![t + 3 * 86400, t - 2 * 86400]).unwrap();
+        // 一条用户已勾选完成但仍保留记录的本地待办
+        c.execute("INSERT INTO todos(id,account_id,msg_id,text,source,due,created,done,edited) VALUES(401,1,10,'已完成含处理结论的待办','manual',NULL,?,1,1)", [t]).unwrap();
+
+        let local = account_local_only_db(c, 1);
+        assert_eq!(local.todos, 3, "必须完整统计账号 1 下所有 3 条未完成待办（300、301、400）");
+        assert_eq!(local.done_todos, 1, "必须如实统计账号 1 下已完成但会被永久删除的本地待办（401）");
+
+        // 诊断导出脱敏：必须彻底抹掉旧日志中含特殊字符（! / @）的代理密码，且保留正常邮箱脱敏和主机端口
+        let diag_raw = "#1 alice@example.com · 收 imap.ex.com:993\n2026-12-23 01:00:00 连不上代理 demo:Example!@proxy.example:8080 和 http://u2:p@ss!@10.0.0.2:7890";
+        let diag_clean = sanitize_diagnostics_text(diag_raw, &[]);
+        assert!(!diag_clean.contains("Example!") && !diag_clean.contains("p@ss!") && !diag_clean.contains("demo:"));
+        assert!(diag_clean.contains("al***@example.com") && diag_clean.contains("proxy.example:8080") && diag_clean.contains("10.0.0.2:7890"));
+
+        // 2) 当 302 勾掉后，300 只剩已过期的无期 AI 子任务 301；有截止日期的主任务 300 绝不能在 list_todos_db 中消失
+        c.execute("UPDATE todos SET done=1 WHERE id=302", []).unwrap();
+        let all_ids: Vec<i64> = list_todos_db(c, "all", 14, t).unwrap().into_iter().map(|x| x.id).collect();
+        assert!(all_ids.contains(&300), "子任务自动过期后，带截止日期的主任务 300 必须依然可见");
+        assert!(!all_ids.contains(&301), "超过 14 天的无期 AI 子任务 301 应被隐藏");
+
+        // 3) clear_todos("stale") 清理 301 时，绝不能连带删除无关的新鲜/带日期空 AI 父任务 400，也不能删除带日期的父任务 300
+        let cleared = clear_todos(c, "stale", 14).unwrap().unwrap();
+        assert_eq!(cleared, 1);
+        let p300_done: i64 = c.query_row("SELECT done FROM todos WHERE id=300", [], |r| r.get(0)).unwrap();
+        let p400_done: i64 = c.query_row("SELECT done FROM todos WHERE id=400", [], |r| r.get(0)).unwrap();
+        let c301_done: i64 = c.query_row("SELECT done FROM todos WHERE id=301", [], |r| r.get(0)).unwrap();
+        assert_eq!(p300_done, 0, "带截止日期的主任务 300 不应被 stale 误清");
+        assert_eq!(p400_done, 0, "无关的新鲜空 AI 父任务 400 不应被 stale 误清");
+        assert_eq!(c301_done, 2, "超期无期 AI 子任务 301 应被软清除（done=2，防重析复活）");
+
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

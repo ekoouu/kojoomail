@@ -3,6 +3,53 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { L } from './i18n'
 
+export type NotifyScope = 'all' | 'normal' | 'important' | 'none'
+export type NotifyAccountMode = 'inherit' | NotifyScope
+export type NotifyPreviewMode = 'full' | 'sender' | 'hidden'
+export type NotifyChannel = 'system' | 'portable'
+
+export type NotificationStatus = {
+  platform: string
+  installKind: 'installed' | 'scoop' | 'portable'
+  channel: NotifyChannel
+  aumid: string
+  portableRegistered: boolean
+  registeredInRegistry: boolean
+  systemEnabled: boolean | null
+  appEnabled: boolean | null
+  quietHoursActive: boolean
+  focusAssist: string
+  canOpenOsSettings: boolean
+  lastError: string | null
+  lastSuccessAt: number | null
+}
+
+export type NotificationDiagEntry = {
+  at: number
+  event: string
+  result: string
+  detail: string
+}
+
+export type NotificationPatch = {
+  notify?: NotifyScope
+  notifyPreviewMode?: NotifyPreviewMode
+  notifySound?: boolean
+  notifyShowCode?: boolean
+  notifyDndEnabled?: boolean
+  notifyDndStart?: number
+  notifyDndEnd?: number
+  notifySuppressForeground?: boolean
+}
+
+export type NotificationTestResult = {
+  ok: boolean
+  channel: NotifyChannel
+  message: string
+}
+
+export type TodoImpact = { total: number; done: number; open: number; openWithDue: number }
+
 export type Addr = { name: string; email: string }
 export type Account = {
   id: number; email: string; displayName: string; label: string; color: string; provider: string
@@ -15,6 +62,13 @@ export type Account = {
   aiLevel: 'full' | 'classify'
   /** 下载多久的历史邮件，天：60 / 180 / 365，0 = 全部 */
   history: number
+  /** 分账号代理：global（跟随全局） / off（直连） / custom（自定义） */
+  proxyMode?: 'global' | 'off' | 'custom'
+  proxyAddr?: string
+  proxyUser?: string
+  proxyHasPass?: boolean
+  /** 分账号通知策略：inherit（跟随全局） / all / normal / important / none */
+  notifyMode?: NotifyAccountMode
 }
 
 /** 可以选作常用分类的 AI 类别（「其他」不当页签） */
@@ -32,9 +86,11 @@ export type AiService = { id: string; provider: string; name: string; base: stri
 export type AiServiceState = { id: string; hasKey: boolean; ready: boolean; cooling: boolean; coolUntil: number | null; last: { ok: boolean; at: number; msg: string; model: string } | null }
 export type Settings = {
   theme: 'system' | 'light' | 'dark'; fontSize: number; density: 'compact' | 'standard' | 'cozy'; serifTitles: boolean
-  autostart: boolean; closeToTray: boolean; defaultAccount: number | null; notify: 'important' | 'all' | 'none'
+  autostart: boolean; closeToTray: boolean; defaultAccount: number | null; notify: NotifyScope
   remoteImages: 'ask' | 'always'; undoSendSecs: number
-  notifyPreview: boolean; notifySound: boolean; aiServices: AiService[]; aiAuto: boolean; aiTodos: boolean; aiScope: 'skip_bulk' | 'all' | 'important'; aiDailyLimit: number
+  notifyPreview: boolean; notifyPreviewMode?: NotifyPreviewMode; notifySound: boolean; notifyShowCode?: boolean
+  notifyDndEnabled?: boolean; notifyDndStart?: number; notifyDndEnd?: number; notifySuppressForeground?: boolean
+  aiServices: AiService[]; aiAuto: boolean; aiTodos: boolean; aiScope: 'skip_bulk' | 'all' | 'important'; aiDailyLimit: number
   /** 自定义要求：追加到批注、起草回复、跟进邮件的提示词末尾 */
   aiCustom: string
   language: 'auto' | 'zh' | 'en'
@@ -42,10 +98,20 @@ export type Settings = {
   conversationView: boolean
   /** 代理：跟随系统 / 不用 / 自定义地址（HTTP 代理，主机:端口） */
   proxyMode: 'system' | 'off' | 'custom'; proxyAddr: string
+  /** 无截止日期的 AI 待办超过多少天后自动隐藏（0 = 永不过期，默认 14） */
+  aiTodoExpireDays?: number
+  /** 发出满多少天未回算待跟进（1–30，默认 3） */
+  followupDays?: number
+  /** 待跟进是否自动排除转发邮件（Fw: / Fwd: / 转发:） */
+  followupSkipForward?: boolean
+  /** 待跟进忽略的收件人邮箱或域名（如 @company.com） */
+  followupIgnore?: string[]
   /** 允许外部 AI Agent 通过 MCP 只读本机邮件（默认关） */
   mcpRead: boolean
   /** 允许外部 AI Agent 通过 MCP 存草稿、标已读、移动邮件（默认关） */
   mcpWrite: boolean
+  /** 用户自备的 Google OAuth 桌面客户端 ID（BYOC，可选；Secret 存在系统凭据库） */
+  googleOauthClientId?: string
 }
 /** 发票台账的筛选：购买方 / 销售方传空字符串 = 没读出来的那些；日期是开票日期 YYYY-MM-DD */
 export type InvoiceFilter = { buyer?: string; seller?: string; accountId?: number; from?: string; to?: string; q?: string; onlyCheck?: boolean; hidden?: boolean; project?: number }
@@ -58,11 +124,11 @@ export type InvoiceFile = { id: number; name: string; ext: string; size: number;
 export type InvoiceDetail = { sellerTax: string; buyerTax: string; files: InvoiceFile[]; extras: InvoiceFile[]; mails: { msgId: number; accountId: number; subject: string; from: string; date: number }[] }
 export type Counts = { inboxUnread: number; important: number; todos: number; later: number; drafts: number; bills: number; followups: number }
 export type CatCount = { cat: string; total: number; unread: number }
-export type Boot = { accounts: Account[]; folders: Folder[]; settings: Settings; status: Status[]; aiConfigured: boolean; aiUsedToday: number; counts: Counts; version: string; portable: boolean; dataDir: string; oauth: string[]; lang: 'zh' | 'en'; exePath?: string }
+export type Boot = { accounts: Account[]; folders: Folder[]; settings: Settings; status: Status[]; aiConfigured: boolean; aiUsedToday: number; counts: Counts; version: string; portable: boolean; dataDir: string; oauth: string[]; googleOauthHasSecret?: boolean; lang: 'zh' | 'en'; exePath?: string; proxyUser?: string; proxyHasPass?: boolean }
 export type MsgLite = {
   id: number; accountId: number; folderId: number; role: string; fromName: string; fromAddr: string; to: Addr[]; subject: string; snippet: string
   date: number; seen: boolean; flagged: boolean; answered: boolean; hasAtt: boolean; bulk: boolean
-  aiCategory: string; aiPriority: string; aiSummary: string; openTodos: number; later: number | null
+  aiCategory: string; aiPriority: string; aiSummary: string; openTodos: number; later: number | null; followupAt?: number | null
   /** 按会话显示时：这一行代表的整串会话（count 是封数，who 是参与的人） */
   thread?: { id: number; count: number; unread: number; who: string[]; hasAtt: boolean; flagged: boolean }
 }
@@ -70,10 +136,10 @@ export type Fact = { k: string; v: string }
 export type AiResult = { state: number; summary: string; category: string; priority: string; reason: string; facts: Fact[]; reply: string; replyLang: string; model: string; error: string }
 export type Todo = {
   id: number; msgId: number | null; accountId: number | null; text: string; due: number | null; priority: string; done: boolean; doneAt: number | null
-  source: string; srcSubject: string; srcFrom: string; created: number
+  source: string; srcSubject: string; srcFrom: string; created: number; parentId?: number | null; childTotal?: number; childDone?: number
 }
 export type Att = { idx: number; name: string; size: number; mime: string; inline: boolean }
-export type MsgFull = MsgLite & { cc: Addr[]; replyTo: string; msgid: string; refs: string; inReplyTo: string; text: string; html: string; atts: Att[]; ai: AiResult | null; aiPending: boolean; todos: Todo[]; code: string }
+export type MsgFull = MsgLite & { cc: Addr[]; replyTo: string; msgid: string; refs: string; inReplyTo: string; text: string; html: string; atts: Att[]; ai: AiResult | null; aiPending: boolean; todos: Todo[]; code: string; followupOff?: boolean; followupReplied?: boolean }
 export type Draft = { id: number; accountId: number | null; to: Addr[]; cc: Addr[]; bcc: Addr[]; subject: string; body: string; replyMsg: number | null; mode: string; updated: number; attachments: string[]; quote: string; sig: number }
 export type ListQuery = { view: 'all' | 'important' | 'later' | 'bills' | 'followup' | 'sent' | 'folder'; accountId?: number | null; folderId?: number | null; filter?: string; search?: string; maxId?: number | null; threads?: boolean; keepId?: number | null; hasAtt?: boolean; days?: number | null; onlyUnread?: boolean; includeIds?: number[]; offset: number; limit: number }
 export type ServerSearchOut = { fetched: number; ids: number[]; searched: number; failed: number; error: string }
@@ -115,7 +181,10 @@ export const api = {
   digest: () => call<Digest>('digest'),
   digestOverview: (force = false) => call<Overview>('digest_overview', { force }),
   aiAsk: (question: string) => call<AskOut>('ai_ask', { question }),
-  followupSet: (id: number, off: boolean) => call<void>('followup_set', { id, off }),
+  followupSet: (id: number, opt: boolean | { off?: boolean; at?: number | null; clearAt?: boolean }) =>
+    typeof opt === 'boolean'
+      ? call<void>('followup_set', { id, off: opt, at: null, clearAt: null })
+      : call<void>('followup_set', { id, off: opt.off ?? null, at: opt.at ?? null, clearAt: opt.clearAt ?? ('at' in opt && opt.at === null) }),
   aiFollowup: (id: number) => call<string>('ai_followup', { id }),
   get: (id: number) => call<MsgFull>('get_message', { id }),
   /** 这封邮件所在的整串会话（按时间从早到晚） */
@@ -136,13 +205,20 @@ export const api = {
   ruleOrder: (ids: number[]) => call<void>('rule_order', { ids }),
   testAccount: (input: AccountIn) => call<void>('test_account', { input }),
   addAccount: (input: AccountIn) => call<number>('add_account', { input }),
-  updateAccount: (id: number, patch: Partial<{ displayName: string; label: string; color: string; signature: string; aiAllowed: boolean; password: string; oauthTicket: string; focus: string[]; aiLevel: 'full' | 'classify'; history: number }>) => call<void>('update_account', { id, patch }),
+  updateAccount: (id: number, patch: Partial<{ displayName: string; label: string; color: string; signature: string; aiAllowed: boolean; password: string; oauthTicket: string; focus: string[]; aiLevel: 'full' | 'classify'; history: number; proxyMode: 'global' | 'off' | 'custom'; proxyAddr: string; notifyMode: NotifyAccountMode }>) => call<void>('update_account', { id, patch }),
+  /** 保存或清除代理账密（accountId = null 表示全局代理；仅存系统凭据库；expectedAddr 必须与已保存代理地址匹配） */
+  saveProxyAuth: (accountId: number | null, user: string, password?: string | null, clear?: boolean, expectedAddr?: string | null) =>
+    call<{ user: string; hasPass: boolean }>('save_proxy_auth', { accountId, user, password: password ?? null, clear: clear ?? null, expectedAddr: expectedAddr ?? null }),
   /** 打开浏览器一键登录，完成后返回票据和登录的邮箱 */
-  oauthLogin: (provider: string, hint?: string) => call<{ ticket: string; email: string }>('oauth_login', { provider, hint: hint ?? null }),
+  oauthLogin: (provider: string, hint?: string, opts?: { useCustom?: boolean; accountId?: number }) =>
+    call<{ ticket: string; email: string }>('oauth_login', { provider, hint: hint ?? null, useCustom: opts?.useCustom ?? null, accountId: opts?.accountId ?? null }),
+  /** 保存或清除用户自备（BYOC）的 Google OAuth 客户端配置（Client ID 存设置，Secret 存系统凭据库） */
+  saveGoogleOauth: (clientId: string, clientSecret?: string) =>
+    call<{ clientId: string; hasSecret: boolean }>('save_google_oauth', { clientId, clientSecret: clientSecret ?? null }),
   oauthCancel: () => call<void>('oauth_cancel'),
   removeAccount: (id: number) => call<void>('remove_account', { id }),
-  /** 这个账号只存在本机、删账号会一起没掉的：草稿几封、没办的待办几条 */
-  accountLocalOnly: (id: number) => call<{ drafts: number; todos: number }>('account_local_only', { id }),
+  /** 这个账号只存在本机、删账号会一起没掉的：草稿几封、未完成待办几条、已完成待办几条 */
+  accountLocalOnly: (id: number) => call<{ drafts: number; todos: number; doneTodos?: number }>('account_local_only', { id }),
   retryAccount: (id: number) => call<void>('retry_account', { id }),
   accountOrder: (ids: number[]) => call<void>('account_order', { ids }),
   send: (d: DraftIn) => call<void>('send_mail', { d }),
@@ -163,11 +239,22 @@ export const api = {
   printHtml: (html: string) => call<void>('print_html', { html }),
   emptyFolder: (folderId: number) => call<number>('empty_folder', { folderId }),
   todos: (filter: string) => call<Todo[]>('list_todos', { filter }),
-  todoSet: (id: number, p: { done?: boolean; text?: string; due?: number | null; priority?: string }) =>
-    call<void>('todo_set', { id, done: p.done ?? null, text: p.text ?? null, due: p.due ?? null, clearDue: 'due' in p && p.due === null, priority: p.priority ?? null }),
-  todoAdd: (text: string, due: number | null, msgId: number | null) => call<number>('todo_add', { text, due, msgId }),
+  todoImpact: (id: number) => call<TodoImpact>('todo_impact', { id }),
+  todoSet: (id: number, p: { done?: boolean; text?: string; due?: number | null; priority?: string; parentId?: number | null; dueScope?: 'self' | 'all_open_children' }) =>
+    call<void>('todo_set', {
+      id,
+      done: p.done ?? null,
+      text: p.text ?? null,
+      due: p.due ?? null,
+      clearDue: 'due' in p && p.due === null,
+      priority: p.priority ?? null,
+      parentId: p.parentId ?? null,
+      clearParent: 'parentId' in p && p.parentId === null,
+      dueScope: p.dueScope ?? null,
+    }),
+  todoAdd: (text: string, due: number | null, msgId: number | null, parentId: number | null = null) => call<number>('todo_add', { text, due, msgId, parentId }),
   todoDelete: (id: number) => call<void>('todo_delete', { id }),
-  todoClear: (scope: 'done' | 'ai' | 'all') => call<number>('todo_clear', { scope }),
+  todoClear: (scope: 'done' | 'ai' | 'stale' | 'all') => call<number>('todo_clear', { scope }),
   // 发票台账
   invoiceList: (filter: InvoiceFilter) => call<InvoiceListing>('invoice_list', { filter }),
   invoiceDetail: (id: number) => call<InvoiceDetail | null>('invoice_detail', { id }),
@@ -192,6 +279,14 @@ export const api = {
   /** 翻译邮件正文：items 是正文里取出的文字段，按原顺序返回译文（后端按邮件+语言缓存） */
   aiTranslate: (id: number, lang: string, items: string[]) => call<string[]>('ai_translate', { id, lang, items }),
   saveSettings: (s: Settings) => call<Settings>('save_settings', { s }),
+  saveNotificationSettings: (patch: NotificationPatch) => call<Settings>('save_notification_settings', { patch }),
+  notificationStatus: () => call<NotificationStatus>('notification_status'),
+  notificationTest: () => call<NotificationTestResult>('notification_test'),
+  notificationDiagnostics: () => call<NotificationDiagEntry[]>('notification_diagnostics'),
+  notificationSetChannel: (channel: NotifyChannel) => call<NotificationStatus>('notification_set_channel', { channel }),
+  notificationRegisterWindows: () => call<NotificationStatus>('notification_register_windows'),
+  notificationUnregisterWindows: () => call<NotificationStatus>('notification_unregister_windows'),
+  notificationOpenSettings: () => call<void>('notification_open_settings'),
   /** 当前界面语言（「跟随系统」由后端按系统语言定） */
   uiLang: () => call<'zh' | 'en'>('ui_lang'),
   setAiKey: (id: string, key: string) => call<boolean>('set_ai_key', { id, key }),

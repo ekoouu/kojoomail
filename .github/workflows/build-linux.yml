@@ -1,5 +1,7 @@
 name: Build Linux Packages
 
+run-name: "Build Linux (${{ github.ref_name }} · ${{ inputs.bundles || 'appimage,deb,rpm' }}${{ inputs.release_request_id != '' && format(' · {0}', inputs.release_request_id) || '' }})"
+
 on:
   push:
     branches:
@@ -10,6 +12,14 @@ on:
         description: 'Package formats to build (comma-separated: appimage,deb,rpm)'
         required: false
         default: 'appimage,deb,rpm'
+      release_request_id:
+        description: 'Unique release request ID for deterministic run matching'
+        required: false
+        default: ''
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-linux:
@@ -63,6 +73,38 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
         run: bash scripts/build-linux.sh "${{ inputs.bundles || 'appimage,deb,rpm' }}"
+
+      - name: Write artifact checksums and manifest
+        env:
+          REQ_ID: ${{ inputs.release_request_id }}
+          BUNDLES: ${{ inputs.bundles || 'appimage,deb,rpm' }}
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          DIST="src-tauri/target/release/bundle/linux-dist"
+          (cd "$DIST" && sha256sum KojooMail_* > SHA256SUMS.txt)
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dist = process.argv[1];
+            const sums = {};
+            for (const line of fs.readFileSync(path.join(dist, "SHA256SUMS.txt"), "utf8").trim().split(/\r?\n/)) {
+              const m = line.match(/^([0-9a-f]{64})\s+\*?(.+)$/);
+              if (m) sums[m[2]] = m[1];
+            }
+            const manifest = {
+              releaseRequestId: process.env.REQ_ID || "",
+              bundles: process.env.BUNDLES || "appimage,deb,rpm",
+              refName: process.env.REF_NAME || "",
+              sha: process.env.GIT_SHA || "",
+              runId: Number(process.env.RUN_ID || 0),
+              files: sums,
+            };
+            fs.writeFileSync(path.join(dist, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+          ' "$DIST"
+          cat "$DIST/SHA256SUMS.txt"
 
       - name: Upload Linux packages
         uses: actions/upload-artifact@v4

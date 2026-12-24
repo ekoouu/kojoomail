@@ -112,6 +112,7 @@ export default function Sidebar() {
   const settings = s.settings
   const used = s.aiUsedToday
   const limit = settings?.aiDailyLimit || 200
+  const fd = settings?.followupDays ?? 3
 
   return (
     <nav className="side" aria-label={L('导航', 'Navigation')}>
@@ -121,7 +122,7 @@ export default function Sidebar() {
       {nav(isView('all', (v) => v.kind === 'all' && !v.accountId), 'inbox', L('全部收件箱', 'All inboxes'), s.counts.inboxUnread, () => s.go({ kind: 'all' }))}
       {nav(isView('important'), 'flag', L('重点', 'Important'), s.counts.important, () => s.go({ kind: 'important' }), L('标了重点的，和 AI 判断需要尽快处理的', 'Emails you flagged, plus the ones AI thinks need attention soon'))}
       {nav(s.page === 'todo', 'todo', L('待办', 'To-dos'), s.counts.todos, () => s.set({ page: 'todo', selected: null }))}
-      {nav(isView('followup'), 'wait', L('待跟进', 'Follow up'), s.counts.followups, () => s.go({ kind: 'followup' }), L('你发出去 3 天以上、对方还没回的邮件', "Emails you sent over 3 days ago that haven't been answered"))}
+      {nav(isView('followup'), 'wait', L('待跟进', 'Follow up'), s.counts.followups, () => s.go({ kind: 'followup' }), L(`你发出去 ${fd} 天以上或已到设定时间、对方还没回的邮件`, `Emails sent over ${fd} ${fd === 1 ? 'day' : 'days'} ago or scheduled for follow-up with no reply yet`))}
       {nav(s.page === 'invoices', 'receipt', L('发票', 'Invoices'), null, () => s.set({ page: 'invoices', selected: null, open: null }), L('邮件附件里的发票：一张一行，重复收到的只算一张，可以按购买方、月份筛出来导出', 'Invoices attached to your emails: one row each, duplicates counted once; filter by buyer or month and export'))}
       {nav(isView('later'), 'clock', L('稍后处理', 'Snoozed'), s.counts.later, () => s.go({ kind: 'later' }))}
       {nav(isView('drafts'), 'draft', L('草稿', 'Drafts'), s.counts.drafts, () => s.go({ kind: 'drafts' }))}

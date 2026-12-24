@@ -121,6 +121,8 @@ pub enum Op {
     SyncAll,
     /// 账号的「历史邮件」范围改了，叫同步任务去补旧邮件
     History,
+    /// 代理配置变更：断开当前连接，立刻按新代理重连
+    Reconnect,
 }
 
 impl Op {
@@ -141,6 +143,7 @@ impl Op {
             Op::SyncFolderQuiet { folder_id } => Op::SyncFolderQuiet { folder_id: *folder_id },
             Op::SyncAll => Op::SyncAll,
             Op::History => Op::History,
+            Op::Reconnect => return None,
         })
     }
 }
@@ -233,6 +236,7 @@ fn park_ops(rx: &mut mpsc::UnboundedReceiver<Op>, backlog: &mut Backlog, why: &s
             Op::Search { reply, .. } => {
                 let _ = reply.send(Err(why.to_string()));
             }
+            Op::Reconnect => {}
             op => {
                 if backlog.len() < MAX_BACKLOG {
                     backlog.push_back((op, 0));
@@ -296,8 +300,13 @@ impl async_imap::Authenticator for XOAuth2 {
 
 /// 连接并登录（添加账号时的测试也用它）
 pub async fn connect(host: &str, port: u16, user: &str, auth: &Auth) -> Result<Session, ConnErr> {
+    connect_for(None, host, port, user, auth).await
+}
+
+/// 按指定账号的代理设置连接并登录（None = 走全局代理）
+pub async fn connect_for(account_id: Option<i64>, host: &str, port: u16, user: &str, auth: &Auth) -> Result<Session, ConnErr> {
     let net = |m: String| ConnErr { auth: false, msg: m };
-    let (tcp, _) = crate::net::dial(host, port).await.map_err(net)?;
+    let (tcp, _) = crate::net::dial_for(account_id, host, port).await.map_err(net)?;
     let cx = native_tls::TlsConnector::new().map_err(|e| net(tr!("TLS 初始化失败：{e}", "TLS setup failed: {e}")))?;
     let tls = tokio::time::timeout(Duration::from_secs(15), tokio_native_tls::TlsConnector::from(cx).connect(host, tcp))
         .await
@@ -455,6 +464,8 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
             }
             continue;
         };
+        // 钥匙串此时已在上面的 spawn_blocking 中解锁（Mac）；确保全局与本账号的代理账密已载入 net.rs
+        crate::commands::hydrate_proxy_auth(&ctx, Some(id));
         set_status(&ctx, id, |s| s.state = "connecting".into());
         // 一键登录的账号：先用长期授权换短期令牌（换不到时同样分授权失效 / 网络问题）
         let used_cached_oauth = cfg.oauth && oauth::has_cached(id);
@@ -466,14 +477,14 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
         // 用户改密码 / 重新登录时版本号会加一（见 secret::cred_gen）
         let base = secret::cred_gen(id);
         let mut res = match auth {
-            Ok(a) => connect(&cfg.host, cfg.port, &cfg.username, &a).await,
+            Ok(a) => connect_for(Some(id), &cfg.host, cfg.port, &cfg.username, &a).await,
             Err(e) => Err(e),
         };
         // 缓存里的短期令牌偶尔会被服务器提前失效（或休眠唤醒边界）：静默换一次新令牌立刻重试，不误报红色「授权失效」
         if used_cached_oauth && matches!(&res, Err(e) if e.auth) {
             oauth::forget(id);
             res = match oauth::access_token(&ctx.http, id, &cfg.provider).await {
-                Ok(t) => connect(&cfg.host, cfg.port, &cfg.username, &Auth::Bearer(t)).await,
+                Ok(t) => connect_for(Some(id), &cfg.host, cfg.port, &cfg.username, &Auth::Bearer(t)).await,
                 Err(e) => Err(ConnErr { auth: e.auth, msg: e.msg }),
             };
         }
@@ -552,8 +563,10 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
                     backfill_q: None,
                     last_peek: 0,
                     broken: false,
+                    reconnect: false,
                 };
                 let r = w.serve(&wake, &stop).await;
+                let want_reconnect = w.reconnect;
                 if let Some(s) = w.s.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(5), async move { let mut s = s; s.logout().await }).await;
                 }
@@ -561,6 +574,11 @@ async fn run(ctx: Arc<Ctx>, id: i64, rx: mpsc::UnboundedReceiver<Op>, wake: Arc<
                 backlog = w.backlog;
                 copied = w.copied;
                 copy_unsure = w.copy_unsure;
+                if want_reconnect {
+                    serve_fails = 0;
+                    set_status(&ctx, id, |s| { s.state = "connecting".into(); s.error.clear(); s.error_kind.clear(); });
+                    continue;
+                }
                 match r {
                     Ok(()) => return, // 收到停止信号
                     Err(e) => {
@@ -634,6 +652,8 @@ struct SessionWorker {
     /// 操作本身办成了、但随后发现连接坏了（比如邮件已经存进「已发送」，接着的同步超时）：
     /// 操作不能重做，连接也不能接着用，记在这里，由 run_ops 断开重连
     broken: bool,
+    /// 用户改了代理设置，需要立刻用新配置重连
+    reconnect: bool,
 }
 
 /// 正在往回补的那个文件夹。uids 是服务器上有、本机还没有的，从新到旧排，只存在内存里，断线重连后重新找
@@ -675,6 +695,9 @@ impl SessionWorker {
                     }
                 }
                 return Err(e);
+            }
+            if self.reconnect {
+                return Err(anyhow!("reconnect"));
             }
             if self.broken {
                 return Err(anyhow!("{}", crate::i18n::t("连接出错，重新连接", "Connection error; reconnecting")));
@@ -1146,8 +1169,8 @@ impl SessionWorker {
             let _ = self.ctx.store.lock().unwrap().refresh_counts(self.cfg.id);
             let _ = self.ctx.app.emit("mail-changed", serde_json::json!({ "accountId": self.cfg.id, "folderId": f.id }));
         }
-        // 新邮件提醒（首次同步不提醒；未读、两天内的才算）
-        if notify_new && !initial {
+        // 新邮件提醒（首次同步、UIDVALIDITY 重建、静默移动重扫都不提醒；未读、两天内的才算）
+        if notify_new && !initial && !rebuilt && !self.skip_rules {
             let fresh: Vec<i64> = inserted.iter().filter(|(id, seen, _, date)| !seen && now() - date < 2 * 86400 && !quiet.contains(id)).map(|x| x.0).collect();
             if !fresh.is_empty() {
                 let _ = self.ctx.newmail_tx.send(fresh);
@@ -1488,7 +1511,7 @@ impl SessionWorker {
                     continue;
                 }
             }
-            crate::ai::code_ready(&self.ctx, id);
+            crate::notify::code_ready(&self.ctx, id);
             let _ = self.ctx.ai_tx.send(crate::ai::Job::Auto(id));
         }
         Ok(())
@@ -2014,7 +2037,8 @@ impl SessionWorker {
             }
             Op::SyncFolder { folder_id } => {
                 if let Some(f) = self.folder_by_id(folder_id) {
-                    self.sync_folder(&f, false).await?;
+                    let notify_inbox = f.role == "inbox";
+                    self.sync_folder(&f, notify_inbox).await?;
                 }
             }
             Op::SyncFolderQuiet { folder_id } => {
@@ -2030,6 +2054,7 @@ impl SessionWorker {
                 self.full_sync().await?;
             }
             Op::History => self.backfill = true,
+            Op::Reconnect => self.reconnect = true,
         }
         Ok(())
     }

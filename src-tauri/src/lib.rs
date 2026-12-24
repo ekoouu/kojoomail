@@ -19,6 +19,9 @@ mod mcp;
 mod mcp_bridge;
 mod mime;
 mod net;
+mod notify;
+#[cfg(windows)]
+mod notify_win;
 mod oauth;
 mod os;
 mod portable;
@@ -54,21 +57,6 @@ pub struct Ctx {
     pub next_token: Mutex<u64>,
     pub settings_cache: Mutex<Option<settings::Settings>>,
     pub http: reqwest::Client,
-}
-
-/// 马上提醒；主题像验证码邮件、正文还没取的先等正文（预取完由 mailbox 调 `ai::code_ready`），
-/// 最多等 15 秒（一次性的，不是轮询）：正文没取到也照常提醒，只是通知里没有验证码
-fn notify_now_or_code(ctx: &Arc<Ctx>, id: i64) {
-    if !ai::wait_code(ctx, id) {
-        ai::notify_msg(ctx, id, None);
-        return;
-    }
-    ctx.code_wait.lock().unwrap().insert(id);
-    let c = ctx.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        ai::code_ready(&c, id);
-    });
 }
 
 #[cfg(windows)]
@@ -173,6 +161,8 @@ fn glass_supported() -> bool {
 pub fn show_main(app: &tauri::AppHandle) {
     // 刚关到托盘、还没来得及锁上就又被打开：先锁上再显示
     lock::before_show(app);
+    // 常驻托盘的用户：打开窗口时距上次查更新超过 6 小时就顺手查一次
+    update::maybe_check(app);
     if let Some(w) = app.get_webview_window("main") {
         set_low_memory(&w, false);
         let _ = w.unminimize();
@@ -317,8 +307,11 @@ pub fn run() {
             });
             app.manage(ctx.clone());
             settings::keep_legacy_ai(&ctx);
-            // 先把设置读进来（代理模式要在收信线程开始连接前生效）
+            // 先把设置和分账号代理读进来（代理模式要在收信线程开始连接前生效）
             settings::load(&ctx);
+            commands::load_account_proxies(&ctx);
+            // 初始化桌面通知（安装版/Scoop 自动绑定 AUMID，纯便携版零注册表写入）
+            notify::init(&ctx);
             {
                 let s = settings::load(&ctx);
                 if s.mcp_read && s.mcp_write {
@@ -338,77 +331,23 @@ pub fn run() {
             }
             update::spawn(app.handle().clone());
 
-            // 点击系统新邮件通知直达对应邮件（#19）；必须在发出任何通知之前注册
+            // 点击系统新邮件通知直达对应邮件（#19，macOS / Linux）；核对原邮件身份避免删除后 rowid 复用误开他信
             {
                 let h = app.handle().clone();
                 let _ = app.notification().on_action(move |ev| {
                     if ev.action_id() == "dismiss" {
                         return;
                     }
-                    let msg_id = ev.notification().and_then(|n| ai::notif_msg_id(n.id()));
-                    let h_ui = h.clone();
-                    let _ = h.run_on_main_thread(move || show_main(&h_ui));
-                    if let Some(id) = msg_id {
-                        let _ = tauri::Emitter::emit(&h, "open-mail", id);
-                    }
+                    let target = ev.notification().and_then(|n| notify::notif_target(n.id()));
+                    notify::open_verified_target(&h, target.as_ref());
                 });
             }
 
-            // 新邮件提醒：会被 AI 分析的先等结果，其余马上提醒
+            // 新邮件提醒：统一交由 notify 模块按 4 档范围、分账号策略、免打扰与突发合并处理
             let c2 = ctx.clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(ids) = nm_rx.recv().await {
-                    let mode = settings::load(&c2).notify;
-                    if mode == "none" {
-                        continue;
-                    }
-                    // 等了 10 分钟还没出结果的（正文一直没取到等）：别再等了，直接提醒
-                    let stale: Vec<i64> = {
-                        let mut p = c2.pending_notify.lock().unwrap();
-                        let old: Vec<i64> = p.iter().filter(|(_, t)| store::now() - **t > 600).map(|(id, _)| *id).collect();
-                        old.iter().for_each(|id| { p.remove(id); });
-                        old
-                    };
-                    for id in stale {
-                        let bulk: bool = c2.store.lock().unwrap().conn.query_row("SELECT bulk FROM messages WHERE id=?", [id], |r| r.get(0)).unwrap_or(true);
-                        if mode == "all" || (mode == "important" && !bulk) {
-                            ai::notify_msg(&c2, id, None);
-                        }
-                    }
-                    for id in ids {
-                        // 广告、通知、订阅：当场本地分类，只有「全部提醒」才弹
-                        if ai::apply_local(&c2, id).is_some() {
-                            if mode == "all" {
-                                notify_now_or_code(&c2, id);
-                            }
-                            continue;
-                        }
-                        // 等 AI 分析完再弹的前提是它真会被分析：不在自动取正文范围里的信（一次来了四十多封时较早的那些）
-                        // AI 拿不到正文，等下去提醒永远不来，直接按普通新信提醒
-                        if ai::will_auto(&c2, id) && mailbox::in_prefetch(&c2, id) {
-                            c2.pending_notify.lock().unwrap().insert(id, store::now());
-                            let _ = c2.ai_tx.send(ai::Job::Auto(id));
-                            // 十分钟还没等到结果就不等了。以前只在「下一批新信到的时候」才回头看有没有等超时的：
-                            // 之后一直没新信的话，这一封的提醒就一直不发
-                            let c3 = c2.clone();
-                            tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_secs(605)).await;
-                                if c3.pending_notify.lock().unwrap().remove(&id).is_none() {
-                                    return;
-                                }
-                                let mode = settings::load(&c3).notify;
-                                let bulk: bool = c3.store.lock().unwrap().conn.query_row("SELECT bulk FROM messages WHERE id=?", [id], |r| r.get(0)).unwrap_or(true);
-                                if mode == "all" || (mode == "important" && !bulk) {
-                                    ai::notify_msg(&c3, id, None);
-                                }
-                            });
-                        } else {
-                            let bulk: bool = c2.store.lock().unwrap().conn.query_row("SELECT bulk FROM messages WHERE id=?", [id], |r| r.get(0)).unwrap_or(true);
-                            if mode == "all" || !bulk {
-                                notify_now_or_code(&c2, id);
-                            }
-                        }
-                    }
+                    notify::on_new_mail(&c2, ids);
                 }
             });
 
@@ -595,6 +534,7 @@ pub fn run() {
             lock::lock_now,
             commands::bootstrap,
             commands::oauth_login,
+            commands::save_google_oauth,
             commands::mark_view_read,
             commands::oauth_cancel,
             commands::get_counts,
@@ -645,6 +585,7 @@ pub fn run() {
             commands::open_url,
             commands::list_todos,
             commands::todo_set,
+            commands::todo_impact,
             commands::todo_add,
             commands::todo_delete,
             commands::todo_clear,
@@ -668,6 +609,15 @@ pub fn run() {
             rules::rule_delete,
             rules::rule_order,
             commands::save_settings,
+            notify::notification_status,
+            notify::notification_test,
+            notify::notification_diagnostics,
+            notify::save_notification_settings,
+            notify::notification_set_channel,
+            notify::notification_register_windows,
+            notify::notification_unregister_windows,
+            notify::notification_open_settings,
+            commands::save_proxy_auth,
             commands::set_ai_key,
             commands::ai_test,
             commands::ai_models,

@@ -54,6 +54,12 @@ const P: Record<string, string> = {
   markdown: 'R2.5 5.5 19 13 2.5|M6 15V9l2.5 3L11 9v6M15.5 9v6M13.5 13l2 2 2-2',
   user: 'C12 8.5 3.5|M5 20c.8-3.7 3.6-5.5 7-5.5s6.2 1.8 7 5.5',
   undo: 'M9 14 4 9l5-5|M4 9h10a6 6 0 0 1 0 12h-3',
+  star: 'M12 3.5l2.55 5.17 5.7.83-4.12 4.02.97 5.68L12 16.52 6.9 19.2l.97-5.68-4.12-4.02 5.7-.83z',
+  chat: 'M5 6.5h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7.5L7 21v-3.5H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z',
+  terminal: 'R3 4.5 18 15 2.5|M7.5 9.5l3 2.5-3 2.5M12.5 14.5h4',
+  copy: 'R9 9 11 11 2|M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5',
+  volume: 'M4.5 9.5h3.5l4.5-4v13l-4.5-4H4.5z|M16 9a4.5 4.5 0 0 1 0 6M18.5 6.8a7.8 7.8 0 0 1 0 10.4',
+  moon: 'M19.5 14.2A7.5 7.5 0 1 1 9.8 4.5a6 6 0 0 0 9.7 9.7z',
 }
 
 export function Icon({ name, size = 17, className = '', style }: { name: keyof typeof P | string; size?: number; className?: string; style?: React.CSSProperties }) {

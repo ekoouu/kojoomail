@@ -7,7 +7,7 @@ import { pendingSends, useApp } from '../store'
 import { api, errText, FOCUS_CATS, type Account, type BackupSummary, type ImportEmlOut } from '../lib/api'
 import { ACCOUNT_COLORS, accountLabel, ago, fullTime, initials } from '../lib/format'
 import { MdView, Seg, Sheet, Switch } from '../ui'
-import { AiServices, COL } from './AiServices'
+import { AiServices } from './AiServices'
 import { GuideContent } from './Guide'
 import { Rules } from './Rules'
 import { folderName } from './Sidebar'
@@ -15,13 +15,16 @@ import { DATA_DIR, IS_MAC, TRAY, VAULT, keyText } from '../lib/platform'
 import { L, catLabel, plural, syncLang } from '../lib/i18n'
 import { foldImages, imageName, unfoldImages } from '../lib/md'
 import { signatureImage } from '../lib/sigimg'
-import { LockSettings } from './Lock'
+import { AboutCommunitySection } from './Community'
+import { NotificationSettings } from './NotificationSettings'
+import { PrivacyNetwork, ProxyCustomFields } from './PrivacyNetwork'
 
-// 侧栏分组，和主界面侧栏一样带小标题
+// 侧栏 4 分组（9 个独立设置页），按使用心智分组，避免单项塞满
 const GROUPS: [string, [string, string, string][]][] = [
-  [L('基本', 'Basics'), [['general', 'gear', L('通用', 'General')], ['accounts', 'mail', L('账号', 'Accounts')], ['ai', 'sparkle', L('AI 与模型', 'AI & models')]]],
-  [L('提醒与操作', 'Alerts & controls'), [['notify', 'bell', L('通知与隐私', 'Notifications & privacy')], ['rules', 'sliders', L('邮件规则', 'Mail rules')], ['keys', 'keyboard', L('快捷键', 'Shortcuts')]]],
-  [L('帮助', 'Help'), [['guide', 'doc', L('使用教程', 'Guide')], ['about', 'info', L('关于', 'About')]]],
+  [L('常规', 'General'), [['general', 'gear', L('通用与外观', 'General & appearance')], ['accounts', 'mail', L('账号', 'Accounts')]]],
+  [L('智能与自动化', 'Smart & automation'), [['ai', 'sparkle', L('AI 与模型', 'AI & models')], ['rules', 'sliders', L('邮件规则', 'Mail rules')]]],
+  [L('提醒与安全', 'Alerts & security'), [['notify', 'bell', L('通知与提醒', 'Notifications & alerts')], ['privacy', 'shield', L('隐私与网络', 'Privacy & network')]]],
+  [L('帮助与关于', 'Help & about'), [['keys', 'keyboard', L('快捷键', 'Shortcuts')], ['guide', 'doc', L('使用教程', 'Guide')], ['about', 'info', L('关于', 'About')]]],
 ]
 
 export default function SettingsPage() {
@@ -49,10 +52,11 @@ export default function SettingsPage() {
           {tab === 'general' && <General />}
           {tab === 'accounts' && <Accounts />}
           {tab === 'ai' && <Ai />}
-          {tab === 'notify' && <NotifyPrivacy />}
           {tab === 'rules' && <Rules />}
+          {tab === 'notify' && <NotificationSettings />}
+          {tab === 'privacy' && <PrivacyNetwork />}
           {tab === 'keys' && <Keys />}
-          {tab === 'guide' && <><Head title={L('使用教程', 'Guide')} lead={L('五分钟了解 Kojoo Mail 怎么用。', 'Learn Kojoo Mail in five minutes.')} /><GuideContent /></>}
+          {tab === 'guide' && <><Head title={L('使用教程', 'Guide')} lead={L('五分钟了解 Kojoo Mail 的全部常用能力。', 'Learn everything Kojoo Mail does in five minutes.')} /><GuideContent /></>}
           {tab === 'about' && <About />}
         </div>
       </main>
@@ -60,99 +64,146 @@ export default function SettingsPage() {
   )
 }
 
-const Head = ({ title, lead }: { title: string; lead: string }) => <div><h1>{title}</h1><p className="lead">{lead}</p></div>
+const Head = ({ title, lead }: { title: string; lead?: string }) => <div><h1>{title}</h1>{lead && <p className="lead">{lead}</p>}</div>
+
+function ThemeThumb({ mode }: { mode: 'light' | 'dark' | 'system' }) {
+  const half = (cls: 'l' | 'd') => (
+    <span className={`tm-half ${cls}`}>
+      <span className="tm-side">
+        <span className="tm-dot" />
+        <span className="tm-bar a" />
+        <span className="tm-bar" />
+        <span className="tm-bar s" />
+      </span>
+      <span className="tm-body">
+        <span className="tm-head" />
+        <span className="tm-line w" />
+        <span className="tm-line" />
+        <span className="tm-line s" />
+      </span>
+    </span>
+  )
+  return (
+    <span className={`tm-frame sq ${mode}`}>
+      {mode === 'light' && half('l')}
+      {mode === 'dark' && half('d')}
+      {mode === 'system' && (
+        <>
+          <span className="tm-split left">{half('l')}</span>
+          <span className="tm-split right">{half('d')}</span>
+        </>
+      )}
+    </span>
+  )
+}
 
 function General() {
   const s = useApp()
   const st = s.settings!
   const save = s.saveSettings
-  const [pm, setPm] = useState(st.proxyMode ?? 'system')
-  const [pa, setPa] = useState(st.proxyAddr ?? '')
-  const commit = () => {
-    const a = pa.trim()
-    if (a && (st.proxyMode !== 'custom' || a !== st.proxyAddr)) save({ proxyMode: 'custom', proxyAddr: a })
-  }
   return (
     <>
-      <Head title={L('通用', 'General')} lead={L('语言、外观、字号和启动方式。', 'Language, appearance, text size and startup.')} />
+      <Head title={L('通用与外观', 'General & appearance')} lead={L('语言、主题配色、排版字号和启动方式。', 'Language, theme, typography and startup preferences.')} />
       <section>
-        <h2 className="gh">{L('语言', 'Language')}</h2>
-        <div className="group sq">
-          <div className="gr" style={{ minHeight: 52 }}><div><div className="lbl">{L('界面语言', 'Interface language')}</div><div className="sub">{L('AI 写的摘要、要点和简报也用这个语言（已有的批注不重写）；建议回复跟着来信的语言', 'AI summaries, key facts and the digest use this language too (existing notes stay as they are); suggested replies follow the sender')}</div></div>
-            <Seg small value={st.language ?? 'auto'} onChange={(v) => save({ language: v })} options={[['auto', '跟随系统 / System'], ['zh', '中文'], ['en', 'English']]} />
+        <h2 className="gh">{L('外观主题', 'Appearance')}</h2>
+        <div className="group sq" style={{ padding: '16px 16px 14px' }}>
+          <div className="theme-grid">
+            {([['light', L('浅色', 'Light')], ['dark', L('深色', 'Dark')], ['system', L('跟随系统', 'System')]] as const).map(([k, label]) => {
+              const on = st.theme === k
+              return (
+                <button key={k} type="button" className={`theme-card${on ? ' on' : ''}`} aria-pressed={on} onClick={() => save({ theme: k })}>
+                  <ThemeThumb mode={k} />
+                  <span className="theme-lbl">
+                    {on && <Icon name="check" size={12} />}
+                    {label}
+                  </span>
+                </button>
+              )
+            })}
           </div>
         </div>
       </section>
       <section>
-        <h2 className="gh">{L('外观', 'Appearance')}</h2>
-        <div className="group sq" style={{ padding: '16px 14px 14px' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 14 }}>
-            {([['light', L('浅色', 'Light')], ['dark', L('深色', 'Dark')], ['system', L('跟随系统', 'System')]] as const).map(([k, label]) => (
-              <button key={k} onClick={() => save({ theme: k })} style={{ border: 0, background: 'transparent', padding: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, cursor: 'pointer', color: 'var(--ink)', fontSize: 12.5, fontWeight: st.theme === k ? 600 : 400 }}>
-                <span className="sq" style={{
-                  width: '100%', height: 64, borderRadius: 8, display: 'block',
-                  background: k === 'light' ? '#F7F7F5' : k === 'dark' ? '#14181E' : 'linear-gradient(105deg, #F7F7F5 0 50%, #14181E 50% 100%)',
-                  boxShadow: st.theme === k ? '0 0 0 2px var(--navy), 0 0 0 4.5px var(--navy-soft)' : '0 0 0 .5px var(--line)',
-                }} />
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      </section>
-      <section>
-        <h2 className="gh">{L('文字与布局', 'Text & layout')}</h2>
+        <h2 className="gh">{L('语言与排版', 'Language & typography')}</h2>
         <div className="group sq">
-          <div style={{ padding: '12px 14px 14px' }}>
-            <div className="row"><label htmlFor="fs" className="lbl" style={{ fontSize: 13.5 }}>{L('正文字号', 'Body text size')}</label><span className="num" style={{ marginLeft: 'auto', fontSize: 12.5, color: 'var(--sec)' }}>{st.fontSize}{st.fontSize === 13 ? L(' · 标准', ' · Default') : ''}</span></div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="translate" size={16} /></span>
+            <div className="grow">
+              <div className="lbl">{L('界面语言', 'Interface language')}</div>
+              <div className="sub">{L('AI 摘要、要点与简报跟随此语言；建议回复自动跟随来信语言', 'AI summaries and digest follow this language; reply drafts follow the sender')}</div>
+            </div>
+            <Seg small value={st.language ?? 'auto'} onChange={(v) => save({ language: v })} options={[['auto', L('跟随系统', 'System')], ['zh', '中文'], ['en', 'English']]} />
+          </div>
+          <div style={{ padding: '14px 16px', borderTop: '.5px solid var(--line-2)' }}>
+            <div className="row"><label htmlFor="fs" className="lbl" style={{ fontSize: 13.5 }}>{L('正文字号', 'Body text size')}</label><span className="num" style={{ marginLeft: 'auto', fontSize: 12.5, color: 'var(--sec)' }}>{st.fontSize} px{st.fontSize === 13 ? L(' · 标准', ' · Default') : ''}</span></div>
             <div className="row" style={{ marginTop: 10, gap: 12 }}>
               <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--sec)' }}>A</span>
               <input id="fs" type="range" min={12} max={16} step={0.5} value={st.fontSize} onChange={(e) => save({ fontSize: Number(e.target.value) })} style={{ flex: 1, accentColor: 'var(--navy)' }} />
               <span style={{ fontSize: 17, fontWeight: 600, color: 'var(--sec)' }}>A</span>
             </div>
             <div className="sq" style={{ marginTop: 12, padding: '12px 14px', borderRadius: 8, background: 'var(--sunken)', boxShadow: 'inset 0 0 0 .5px var(--line-2)' }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--sec)', marginBottom: 4 }}>{L('预览', 'Preview')}</div>
+              <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--sec)', marginBottom: 4 }}>{L('实时预览', 'Live preview')}</div>
               <div style={{ fontSize: st.fontSize, lineHeight: 1.6, color: 'var(--ink-2)' }}>Thank you for your inquiry. We can supply 2,000 sets with FSC certification. 感谢询价，我们可以提供 2,000 套带 FSC 认证的竹餐具。</div>
             </div>
-            <div className="hint">{L('影响读信和写信的正文。', 'Applies to the body of emails you read and write. ')}{IS_MAC ? '' : L('要整体放大界面，用 Ctrl + 加号。', 'To zoom the whole interface, press Ctrl + plus.')}</div>
+            <div className="hint">{L('作用于读信和写信正文。', 'Applies to reading and composing body text. ')}{IS_MAC ? '' : L('整体缩放界面请用 Ctrl + 加号 / 减号。', 'Use Ctrl + / - to zoom the whole interface.')}</div>
           </div>
-          <div className="gr"><span className="lbl">{L('信息密度', 'Density')}</span><Seg small value={st.density} onChange={(v) => save({ density: v })} options={[['compact', L('紧凑', 'Compact')], ['standard', L('标准', 'Default')], ['cozy', L('宽松', 'Comfortable')]]} /></div>
-          <div className="gr"><div><div className="lbl">{L('邮件标题用宋体', 'Serif email subjects')}</div><div className="sub">{L('读信时的标题更有阅读感', 'A more bookish look for subjects when reading')}</div></div><Switch label={L('邮件标题用宋体', 'Serif email subjects')} on={st.serifTitles} onChange={(v) => save({ serifTitles: v })} /></div>
-          <div className="gr"><div><div className="lbl">{L('按会话显示', 'Conversation view')}</div><div className="sub">{L('同一来回的邮件在列表里合成一行，点开按时间看整串；回复、删除等仍只针对单封', 'Replies in the same conversation share one row in the list; open it to read the whole exchange in order. Reply, delete and other actions still apply to one email at a time')}</div></div><Switch label={L('按会话显示', 'Conversation view')} on={!!st.conversationView} onChange={(v) => save({ conversationView: v })} /></div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="lines" size={16} /></span>
+            <div className="grow">
+              <div className="lbl">{L('列表信息密度', 'List density')}</div>
+              <div className="sub">{L('控制邮件列表每行的上下留白', 'Adjust vertical spacing of email rows')}</div>
+            </div>
+            <Seg small value={st.density} onChange={(v) => save({ density: v })} options={[['compact', L('紧凑', 'Compact')], ['standard', L('标准', 'Default')], ['cozy', L('宽松', 'Comfortable')]]} />
+          </div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="doc" size={16} /></span>
+            <div className="grow">
+              <div className="lbl">{L('邮件标题用宋体', 'Serif email subjects')}</div>
+              <div className="sub">{L('读信页标题使用衬线字体，提升长文阅读感', 'Use a serif typeface for reading-pane subject headers')}</div>
+            </div>
+            <Switch label={L('邮件标题用宋体', 'Serif email subjects')} on={st.serifTitles} onChange={(v) => save({ serifTitles: v })} />
+          </div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="chat" size={16} /></span>
+            <div className="grow">
+              <div className="lbl">{L('按会话显示', 'Conversation view')}</div>
+              <div className="sub">{L('同一来回的邮件合成一行，点开按时间看整串；回复、删除仍只针对单封', 'Group replies into one row; actions still apply to a single email at a time')}</div>
+            </div>
+            <Switch label={L('按会话显示', 'Conversation view')} on={!!st.conversationView} onChange={(v) => save({ conversationView: v })} />
+          </div>
         </div>
       </section>
       <section>
-        <h2 className="gh">{L('启动与默认', 'Startup & defaults')}</h2>
+        <h2 className="gh">{L('启动与托盘', 'Startup & tray')}</h2>
         <div className="group sq">
-          {!s.portable && <div className="gr"><div><div className="lbl">{L('开机自动启动', 'Start at login')}</div><div className="sub">{L(`启动后在${TRAY}里收信，不弹窗口`, `Receives mail in the ${TRAY} without opening a window`)}</div></div><Switch label={L('开机自动启动', 'Start at login')} on={st.autostart} onChange={(v) => save({ autostart: v })} /></div>}
-          <div className="gr"><div><div className="lbl">{L(`关闭窗口时缩到${TRAY}`, `Keep running in the ${TRAY} when closed`)}</div><div className="sub">{L('继续收新邮件；要彻底退出，', 'Keeps receiving new mail. To quit completely, ')}{IS_MAC ? L('按 ⌘Q', 'press ⌘Q') : L('右键托盘图标选「退出」', 'right-click the tray icon and choose Quit')}</div></div><Switch label={L('关闭窗口时缩到托盘', `Keep running in the ${TRAY} when closed`)} on={st.closeToTray} onChange={(v) => save({ closeToTray: v })} /></div>
+          {!s.portable && (
+            <div className="gr set-gr">
+              <span className="set-row-ico sq"><Icon name="refresh" size={16} /></span>
+              <div className="grow">
+                <div className="lbl">{L('开机自动启动', 'Start at login')}</div>
+                <div className="sub">{L(`启动后自动静默收信并驻留在${TRAY}`, `Start silently in the ${TRAY} to receive mail in the background`)}</div>
+              </div>
+              <Switch label={L('开机自动启动', 'Start at login')} on={st.autostart} onChange={(v) => save({ autostart: v })} />
+            </div>
+          )}
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="minus" size={16} /></span>
+            <div className="grow">
+              <div className="lbl">{L(`关闭窗口时缩到${TRAY}`, `Keep running in the ${TRAY} when closed`)}</div>
+              <div className="sub">{L('后台继续收信并提醒；彻底退出请', 'Keeps checking for mail. To quit completely, ')}{IS_MAC ? L('按 ⌘Q', 'press ⌘Q') : L('右键托盘图标选「退出」', 'right-click the tray icon and choose Quit')}</div>
+            </div>
+            <Switch label={L('关闭窗口时缩到托盘', `Keep running in the ${TRAY} when closed`)} on={st.closeToTray} onChange={(v) => save({ closeToTray: v })} />
+          </div>
           {s.accounts.length > 1 && (
-            <div className="gr"><span className="lbl">{L('默认发件账号', 'Default sending account')}</span>
+            <div className="gr set-gr">
+              <span className="set-row-ico sq"><Icon name="send" size={16} /></span>
+              <div className="grow">
+                <div className="lbl">{L('默认发件账号', 'Default sending account')}</div>
+                <div className="sub">{L('新建邮件时默认选中的发件邮箱', 'Account pre-selected when starting a new email')}</div>
+              </div>
               <select className="field" style={{ width: 'auto', height: 28, fontSize: 12.5 }} value={st.defaultAccount ?? s.accounts[0]?.id} onChange={(e) => save({ defaultAccount: Number(e.target.value) })}>
                 {s.accounts.map((a) => <option key={a.id} value={a.id}>{a.label ? `${a.label} · ${a.email}` : a.email}</option>)}
               </select>
-            </div>
-          )}
-        </div>
-      </section>
-      <LockSettings />
-      <section>
-        <h2 className="gh">{L('网络', 'Network')}</h2>
-        <div className="group sq">
-          <div className="gr"><div><div className="lbl">{L('代理', 'Proxy')}</div><div className="sub">{L('收发邮件和 AI 连接走哪条路；国内用 Gmail 或 OpenAI 需要代理。已连上的账号下次重新连接时生效', 'How mail and AI connections are made; Gmail or OpenAI in mainland China needs a proxy. Accounts already connected pick this up the next time they reconnect')}</div></div>
-            <Seg small value={pm} options={[['system', L('跟随系统', 'System')], ['off', L('不用代理', 'None')], ['custom', L('自定义', 'Custom')]]} onChange={(v) => {
-              if (v === 'custom') {
-                setPm('custom')
-                if (pa.trim()) save({ proxyMode: 'custom', proxyAddr: pa.trim() })
-              } else {
-                setPm(v)
-                save({ proxyMode: v })
-              }
-            }} />
-          </div>
-          {pm === 'custom' && (
-            <div className="gr"><div><div className="lbl">{L('代理地址', 'Proxy address')}</div><div className="sub">{L('HTTP 代理的 主机:端口，比如 Clash 的 127.0.0.1:7890；不支持 SOCKS。代理连不上时会直接提示，不会自动改成直连', 'host:port of an HTTP proxy, e.g. 127.0.0.1:7890 for Clash; SOCKS is not supported. If the proxy is unreachable you get an error instead of a silent direct connection')}</div></div>
-              <input className="field" style={{ width: 190, height: 28, fontSize: 12.5 }} placeholder="127.0.0.1:7890" spellCheck={false} autoCapitalize="off" autoCorrect="off" aria-label={L('代理地址', 'Proxy address')} value={pa} onChange={(e) => setPa(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()} />
             </div>
           )}
         </div>
@@ -215,8 +266,13 @@ function AccountCard({ a, open = true, onToggle, onUp, onDown }: { a: Account; o
   const [sigMode, setSigMode] = useState<'edit' | 'preview'>('edit')
   // 常用分类：本地先变（连点几个不会互相覆盖），保存后以后端为准
   const [focus, setFocus] = useState(a.focus)
+  const [accPm, setAccPm] = useState<'global' | 'off' | 'custom'>(a.proxyMode ?? 'global')
   useEffect(() => setFocus(a.focus), [a.focus.join('|')])
-  const save = async (p: Parameters<typeof api.updateAccount>[1]) => { try { await api.updateAccount(a.id, p); s.refreshMeta() } catch (e) { s.toast(errText(e), { kind: 'err' }) } }
+  useEffect(() => { setAccPm(a.proxyMode ?? 'global') }, [a.proxyMode])
+  const save = async (p: Parameters<typeof api.updateAccount>[1]): Promise<boolean> => {
+    try { await api.updateAccount(a.id, p); await s.refreshMeta(); return true }
+    catch (e) { s.toast(errText(e), { kind: 'err' }); return false }
+  }
   // 签名里的图片存的是一长串字符，输入框里换成短名字（sig-image-…）显示，见 md.ts 的 foldImages
   const sigBox = useRef<HTMLTextAreaElement>(null)
   // 签名的保存一个接一个做：点「插入图片」时输入框先失去焦点存一次旧的，紧接着存带图片的，后一次不能被前一次盖掉
@@ -248,6 +304,13 @@ function AccountCard({ a, open = true, onToggle, onUp, onDown }: { a: Account; o
           <span className="acct-name">
             <span className="truncate">{accountLabel(a)}</span>
             {a.label && <span className="truncate sub">{a.email}</span>}
+          </span>
+          <span className="acct-caps">
+            <span className="tag">{!a.aiAllowed ? L('不用 AI', 'No AI') : a.aiLevel === 'classify' ? L('只分类', 'Classify') : L('AI 完整', 'AI Full')}</span>
+            {a.proxyMode === 'custom' && <span className="tag navy">{L('独立代理', 'Proxy')}</span>}
+            {a.notifyMode && a.notifyMode !== 'inherit' && (
+              <span className="tag">{a.notifyMode === 'none' ? L('静音', 'Muted') : a.notifyMode === 'important' ? L('仅重点', 'Important') : a.notifyMode === 'all' ? L('全提醒', 'All alerts') : L('普通提醒', 'Regular')}</span>
+            )}
           </span>
           <span className={`acct-state${bad ? ' bad' : st?.state === 'idle' || st?.state === 'syncing' ? ' ok' : ''}`}><i /><span className="truncate">{state}</span></span>
           <span className={`chev${open ? ' open' : ''}`}><Icon name="right" size={13} /></span>
@@ -298,16 +361,57 @@ function AccountCard({ a, open = true, onToggle, onUp, onDown }: { a: Account; o
           <div style={{ flex: '1 1 auto', minWidth: 0 }}><div className="lbl">{L('历史邮件', 'Mail history')}</div><div className="sub">{L('下载多久以前的邮件到这台电脑，下载了才看得到、搜得到。只多下载发件人、标题这些信息，正文点开才取。范围越大占的空间越多，第一次补齐要一些时间；改小不会删掉已经下载的', 'How far back to download mail to this computer. Only downloaded mail can be seen and searched. Just senders and subjects are fetched; bodies load when you open an email. A longer range uses more space and takes a while to catch up the first time; a shorter range keeps mail already downloaded')}</div></div>
           <Seg small value={String(a.history ?? 60)} onChange={(v) => save({ history: Number(v) })} options={[['60', L('60 天', '60 days')], ['180', L('半年', '6 months')], ['365', L('一年', '1 year')], ['0', L('全部', 'All')]]} />
         </div>
+        <div className="acct-sub-h">{L('通知与网络', 'Alerts & network')}</div>
+        <div className="gr set-gr">
+          <div className="grow"><div className="lbl">{L('新邮件提醒策略', 'Notification rule')}</div><div className="sub">{L('单独调整这个邮箱的提醒档位，不选则跟随「通知与提醒」全局设置', 'Override global notification scope for this mailbox')}</div></div>
+          <select className="field" style={{ width: 'auto', minWidth: 120, height: 28, fontSize: 12.5 }} aria-label={L('账号通知策略', 'Account notification mode')} value={a.notifyMode ?? 'inherit'} onChange={(e) => void save({ notifyMode: e.target.value as Account['notifyMode'] })}>
+            <option value="inherit">{L('跟随全局', 'Use global')}</option>
+            <option value="all">{L('全部', 'All')}</option>
+            <option value="normal">{L('普通', 'Regular')}</option>
+            <option value="important">{L('仅重点', 'Important')}</option>
+            <option value="none">{L('静音', 'Muted')}</option>
+          </select>
+        </div>
+        <div className="gr set-gr">
+          <div style={{ flex: '1 1 auto', minWidth: 0 }}><div className="lbl">{L('代理', 'Proxy')}</div><div className="sub">{L('可为这个邮箱单独指定代理或直连，例如国内邮箱直连、Gmail 走独立代理；修改后立即重连', 'Override the global proxy for this mailbox (e.g. direct for local mail, custom proxy for Gmail); reconnects immediately')}</div></div>
+          <Seg small value={accPm} options={[['global', L('跟随全局', 'Global')], ['off', L('不用代理', 'Direct')], ['custom', L('自定义', 'Custom')]]} onChange={(v) => {
+            setAccPm(v)
+            if (v !== 'custom') void save({ proxyMode: v })
+          }} />
+        </div>
+        {accPm === 'custom' && (
+          <ProxyCustomFields
+            accountId={a.id}
+            savedAddr={a.proxyAddr ?? ''}
+            savedUser={a.proxyUser ?? ''}
+            hasPass={!!a.proxyHasPass}
+            ariaPrefix={accountLabel(a)}
+            onSaveAddr={(addr) => save({ proxyMode: 'custom', proxyAddr: addr })}
+            onChanged={s.refreshMeta}
+          />
+        )}
+        <div className="acct-sub-h">{L('服务器与账号管理', 'Server & danger zone')}</div>
         <div className="gr"><div><div className="lbl">{L('服务器', 'Servers')}</div><div className="sub mono">{a.imapHost}:{a.imapPort} · {a.smtpHost}:{a.smtpPort}</div></div>
           <button className="btn sm sq" onClick={() => s.set({ repairAccount: a.id })}>{a.auth === 'oauth' ? L('重新登录', 'Sign in again') : L('更换密码', 'Change password')}</button>
         </div>
         <div className="gr"><span className="lbl" style={{ color: 'var(--accent-text)' }}>{L('删除这个账号', 'Remove this account')}</span>
           <button className="btn sm sq danger" onClick={async () => {
-            // 草稿和待办只存在本机，删账号会一起没掉：有的话如实说清楚有几个
+            // 草稿和待办（含已完成记录）只存在本机，删账号会一起没掉：如实说明数量；统计失败时也明确提醒
             const n = await api.accountLocalOnly(a.id).catch(() => null)
-            const parts = n ? [n.drafts ? L(`${n.drafts} 封没发出去的草稿`, `${n.drafts} unsent ${n.drafts === 1 ? 'draft' : 'drafts'}`) : '', n.todos ? L(`${n.todos} 条没办的待办`, `${n.todos} open ${n.todos === 1 ? 'to-do' : 'to-dos'}`) : ''].filter(Boolean) : []
-            const lost = parts.length ? L(`\n\n注意：这个邮箱的 ${parts.join('、')}只存在这台电脑上，会一起删除，删了找不回来。`, `\n\nNote: this account's ${parts.join(' and ')} exist only on this computer and will be deleted for good.`) : ''
-            if (!await ask(L(`从 Kojoo Mail 里删除 ${a.email}？\n只删除这台电脑上的缓存，服务器上的邮件不受影响。${lost}`, `Remove ${a.email} from Kojoo Mail?\nOnly the copy on this computer is removed; mail on the server isn't affected.${lost}`))) return
+            let lost = ''
+            if (n === null) {
+              lost = L('\n\n注意：未能统计该账号的本机草稿与待办数量；删除账号会永久清除该账号只保存在这台电脑上的草稿和待办记录（含已完成）。', '\n\nNote: couldn’t count local drafts/to-dos; removing this account permanently deletes all drafts and to-dos (including completed ones) stored only on this computer.')
+            } else {
+              const parts = [
+                n.drafts ? L(`${n.drafts} 封没发出去的草稿`, `${n.drafts} unsent ${n.drafts === 1 ? 'draft' : 'drafts'}`) : '',
+                n.todos ? L(`${n.todos} 条未完成待办`, `${n.todos} open ${n.todos === 1 ? 'to-do' : 'to-dos'}`) : '',
+                n.doneTodos ? L(`${n.doneTodos} 条已完成待办记录`, `${n.doneTodos} completed ${n.doneTodos === 1 ? 'to-do' : 'to-dos'}`) : '',
+              ].filter(Boolean)
+              if (parts.length) {
+                lost = L(`\n\n注意：这个邮箱的 ${parts.join('、')}只存在这台电脑上，会一起删除，删了找不回来。`, `\n\nNote: this account's ${parts.join(', ')} exist only on this computer and will be deleted for good.`)
+              }
+            }
+            if (!await ask(L(`从 Kojoo Mail 里删除 ${a.email}？\n只删除这台电脑上的本地数据，服务器上的邮件不受影响。${lost}`, `Remove ${a.email} from Kojoo Mail?\nOnly local data on this computer is removed; mail on the server isn't affected.${lost}`))) return
             try { await api.removeAccount(a.id); await s.refreshMeta(); s.go({ kind: 'all' }) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
           }}>{L('删除', 'Remove')}</button>
         </div>
@@ -328,19 +432,36 @@ function Ai() {
         <h2 className="gh">{L('自动分析', 'Automatic analysis')}</h2>
         <div className="group sq">
           {/* 早期的「分析范围 → 不自动分析」（important）和开关是一回事：统一看成关 */}
-          <div className="gr"><div><div className="lbl">{L('新邮件到达时自动分析', 'Analyze new mail automatically')}</div>{!(st.aiAuto && st.aiScope !== 'important') && <div className="sub">{L('关着时只在你点「让 AI 分析」、起草回复时调用 AI', 'When off, AI runs only when you click Analyze with AI or draft a reply')}</div>}</div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="sparkle" size={16} /></span>
+            <div className="grow"><div className="lbl">{L('新邮件到达时自动分析', 'Analyze new mail automatically')}</div>{!(st.aiAuto && st.aiScope !== 'important') && <div className="sub">{L('关着时只在你点「让 AI 分析」、起草回复时调用 AI', 'When off, AI runs only when you click Analyze with AI or draft a reply')}</div>}</div>
             <Switch label={L('自动分析', 'Automatic analysis')} on={st.aiAuto && st.aiScope !== 'important'} onChange={(v) => s.saveSettings({ aiAuto: v, aiScope: v && st.aiScope === 'important' ? 'skip_bulk' : st.aiScope })} />
           </div>
-          <div className="gr"><div><div className="lbl">{L('从邮件里自动生成待办', 'Create to-dos from emails')}</div><div className="sub">{st.aiTodos ? L('AI 分析邮件时，把需要你办的事列进「待办」', 'When AI analyzes an email, things you need to do go to To-dos') : L('已关闭：AI 不再往「待办」里加东西，只有你自己加的；已有的不受影响', 'Off: AI adds nothing to To-dos, only your own; existing ones stay')}</div></div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="todo" size={16} /></span>
+            <div className="grow"><div className="lbl">{L('从邮件里自动生成待办', 'Create to-dos from emails')}</div><div className="sub">{st.aiTodos ? L('AI 分析邮件时，把需要你办的事列进「待办」（广告、通知和订阅邮件不会自动生成待办）', 'When AI analyzes an email, actionable items go to To-dos (ads, notifications and newsletters are always skipped)') : L('已关闭：AI 不再往「待办」里加东西，只有你自己加的；已有的不受影响', 'Off: AI adds nothing to To-dos, only your own; existing ones stay')}</div></div>
             <Switch label={L('自动生成待办', 'Create to-dos automatically')} on={st.aiTodos} onChange={(v) => s.saveSettings({ aiTodos: v })} />
           </div>
-          {st.aiAuto && st.aiScope !== 'important' && (
-            <div className="gr"><span className="lbl">{L('分析范围', 'What to analyze')}</span><Seg small value={st.aiScope} onChange={(v) => s.saveSettings({ aiScope: v })} options={[['all', L('全部', 'Everything')], ['skip_bulk', L('跳过通知和广告', 'Skip notifications & ads')]]} /></div>
+          {st.aiTodos && (
+            <div className="gr set-gr">
+              <span className="set-row-ico sq"><Icon name="clock" size={16} /></span>
+              <div className="grow"><div className="lbl">{L('无截止日期 AI 待办自动过期', 'Auto-expire undated AI to-dos')}</div><div className="sub">{L('AI 提取且没有截止日期的待办超过天数后自动隐藏，手动添加或带截止日期的永久保留', 'Undated AI to-dos older than this are automatically hidden; manual and dated to-dos never expire')}</div></div>
+              <Seg small value={String(st.aiTodoExpireDays ?? 14)} onChange={(v) => s.saveSettings({ aiTodoExpireDays: Number(v) })} options={[['7', L('7 天', '7d')], ['14', L('14 天', '14d')], ['30', L('30 天', '30d')], ['0', L('永不过期', 'Never')]]} />
+            </div>
           )}
-          <div className="gr"><span className="lbl">{L('每日上限', 'Daily limit')}</span>
-            <div className="row" style={{ gap: 8, ...COL }}>
-              <input type="number" className="field inset num" style={{ width: 90, textAlign: 'right' }} min={0} max={5000} value={st.aiDailyLimit} onChange={(e) => s.saveSettings({ aiDailyLimit: Number(e.target.value) || 0 })} />
-              <span style={{ fontSize: 12.5, color: 'var(--sec)' }}>{L(`封 · 今天已用 ${s.aiUsedToday}`, `emails · ${s.aiUsedToday} used today`)}</span>
+          {st.aiAuto && st.aiScope !== 'important' && (
+            <div className="gr set-gr">
+              <span className="set-row-ico sq"><Icon name="sliders" size={16} /></span>
+              <div className="grow"><div className="lbl">{L('分析范围', 'What to analyze')}</div><div className="sub">{L('跳过通知与广告可大幅节省模型额度', 'Skipping notifications and ads saves model usage')}</div></div>
+              <Seg small value={st.aiScope} onChange={(v) => s.saveSettings({ aiScope: v })} options={[['all', L('全部', 'Everything')], ['skip_bulk', L('跳过通知和广告', 'Skip notifications & ads')]]} />
+            </div>
+          )}
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="lines" size={16} /></span>
+            <div className="grow"><div className="lbl">{L('每日上限', 'Daily limit')}</div><div className="sub">{L(`今天已自动分析 ${s.aiUsedToday} 封`, `${s.aiUsedToday} emails analyzed automatically today`)}</div></div>
+            <div className="row" style={{ gap: 6, flex: 'none' }}>
+              <input type="number" className="field inset num" style={{ width: 84, textAlign: 'right' }} min={0} max={5000} value={st.aiDailyLimit} onChange={(e) => s.saveSettings({ aiDailyLimit: Number(e.target.value) || 0 })} />
+              <span style={{ fontSize: 12.5, color: 'var(--sec)' }}>{L('封 / 天', '/ day')}</span>
             </div>
           </div>
         </div>
@@ -372,113 +493,256 @@ function Ai() {
           </div>
         </div>
       </section>
-      <section>
-        <h2 className="gh">{L('外部 AI Agent（MCP）', 'External AI agents (MCP)')}</h2>
-        <div className="group sq">
-          <div className="gr" style={{ minHeight: 52 }}>
-            <div className="grow"><div className="lbl">{L('允许 AI Agent 通过 MCP 读取邮件', 'Let AI agents read mail through MCP')}</div><div className="sub">{L('打开后，你在自己电脑上配置的 AI Agent（Claude Desktop、Cursor 等）可以搜索和读取这台电脑上已同步的邮件、AI 批注和待办。默认只能读；上面关了「允许发给 AI」的邮箱读不到。邮件内容会交给你的 Agent 所用的模型服务', 'When on, AI agents you set up on this computer (Claude Desktop, Cursor, etc.) can search and read synced mail, AI notes and to-dos here. Read only by default; mailboxes with “Allow AI” turned off above stay hidden. Mail content is passed to the model service your agent uses')}</div></div>
-            <Switch label={L('允许 AI Agent 通过 MCP 读取邮件', 'Let AI agents read mail through MCP')} on={!!st.mcpRead} onChange={async (v) => {
-              if (v && !await ask(L('打开后：\n\n· 你配置的 AI Agent 能读到允许发给 AI 的邮箱里、已同步到这台电脑的邮件、AI 批注和待办\n· 邮件内容会发给这个 Agent 自己用的模型服务\n· 随时可以在这里关掉，关掉后立刻生效\n\n确定打开吗？', 'Once on:\n\n· AI agents you set up can read the synced mail, AI notes and to-dos of mailboxes that allow AI\n· Mail content is sent to the model service the agent itself uses\n· You can turn this off here at any time; it takes effect immediately\n\nTurn it on?'))) return
-              s.saveSettings(v ? { mcpRead: true } : { mcpRead: false, mcpWrite: false })
-            }} />
-          </div>
-          {st.mcpRead && (
-            <div className="gr" style={{ minHeight: 52 }}>
-              <div className="grow"><div className="lbl">{L('允许 AI Agent 写草稿和整理邮件', 'Let AI agents write drafts and organize mail')}</div><div className="sub">{L('打开后，Agent 还可以把写好的信存进草稿（不会发出，要你在写信窗口看过后自己点发送）、标已读 / 未读、把邮件移到别的文件夹。不能发信、不能删除、不能移到「已删除」和「垃圾邮件」，草稿不能带附件和密送。要 Kojoo Mail 开着才办得了；打开或关掉后重启一下 Agent', 'When on, agents can also save emails as drafts (never sent: you review and send them yourself in the compose window), mark mail read or unread, and move mail to other folders. They can’t send, delete, or move mail to Trash or Junk, and drafts can’t carry attachments or Bcc. Kojoo Mail has to be running; restart your agent after changing this')}</div></div>
-              <Switch label={L('允许 AI Agent 写草稿和整理邮件', 'Let AI agents write drafts and organize mail')} on={!!st.mcpWrite} onChange={async (v) => {
-                if (v && !await ask(L('打开后，你配置的 AI Agent 可以：\n\n· 把信存进草稿（不会自己发出去）\n· 标已读 / 未读\n· 把邮件移到别的文件夹（不能删除）\n\n邮件里如果有人写了骗 AI 的话，Agent 可能会照着去移动邮件或写草稿，所以草稿发出前请看一眼收件人。随时可以在这里关掉。\n\n确定打开吗？', 'Once on, AI agents you set up can:\n\n· save emails as drafts (never send them)\n· mark mail read or unread\n· move mail to other folders (never delete)\n\nAn email written to trick an AI could make the agent move mail or write a draft, so check the recipients before you send a draft. You can turn this off here at any time.\n\nTurn it on?'))) return
-                s.saveSettings({ mcpWrite: v })
-              }} />
-            </div>
-          )}
-          {st.mcpRead && <McpConfig />}
-        </div>
-      </section>
+      <McpSection />
     </>
   )
 }
 
-function McpConfig() {
+function McpSection() {
   const s = useApp()
-  const text = JSON.stringify({ mcpServers: { kojoomail: { command: s.exePath || 'kojoomail', args: ['--mcp'] } } }, null, 2)
+  const st = s.settings!
+  const [fmt, setFmt] = useState<'json' | 'toml' | 'cli'>('json')
+  const [copied, setCopied] = useState(false)
+  const exe = s.exePath || 'kojoomail'
+  const allowedAccounts = s.accounts.filter((a) => a.aiAllowed).length
+  const totalAccounts = s.accounts.length
+
+  const jsonText = JSON.stringify({ mcpServers: { kojoomail: { command: exe, args: ['--mcp'] } } }, null, 2)
+  const tomlExe = exe.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+  const tomlText = `[mcp_servers.kojoomail]\ncommand = "${tomlExe}"\nargs = ["--mcp"]`
+  const cliText = `claude mcp add kojoomail -- "${exe}" --mcp`
+  const copyText = fmt === 'json' ? jsonText : fmt === 'toml' ? tomlText : cliText
+
   const copy = async () => {
     let ok = false
     try {
-      await navigator.clipboard.writeText(text)
+      await navigator.clipboard.writeText(copyText)
       ok = true
     } catch {
-      // 剪贴板接口用不了时退回老办法
       const t = document.createElement('textarea')
-      t.value = text
+      t.value = copyText
       t.style.cssText = 'position:fixed;opacity:0'
       document.body.appendChild(t)
       t.select()
       try { ok = document.execCommand('copy') } catch { ok = false }
       t.remove()
     }
-    if (ok) s.toast(L('已复制', 'Copied'), { ttl: 2500 })
-    else s.toast(L('没复制成功，请手动选中复制', "Couldn't copy. Select the text and copy it manually."), { kind: 'err' })
+    if (ok) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+      s.toast(L('已复制配置', 'Configuration copied'), { ttl: 2200 })
+    } else {
+      s.toast(L('没复制成功，请手动选中复制', "Couldn't copy. Select the text and copy it manually."), { kind: 'err' })
+    }
   }
-  return (
-    <div style={{ padding: '10px 14px 12px' }}>
-      <div className="row" style={{ gap: 8, marginBottom: 8 }}>
-        <div className="sub grow">{L('把下面这段加进 Agent 的 MCP 配置里，然后重启 Agent', 'Add this to your agent MCP configuration, then restart the agent')}</div>
-        <button className="btn sm sq" onClick={copy}>{L('复制', 'Copy')}</button>
-      </div>
-      <pre className="mono" style={{ margin: 0, background: 'var(--sunken)', padding: '8px 10px', borderRadius: 6, fontSize: 12, userSelect: 'text', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{text}</pre>
-    </div>
-  )
-}
 
-function NotifyPrivacy() {
-  const s = useApp()
-  const st = s.settings!
   return (
-    <>
-      <Head title={L('通知与隐私', 'Notifications & privacy')} lead={L('什么时候打扰你，以及邮件里的追踪图片。', 'When to interrupt you, and tracking images in email.')} />
-      <section>
-        <h2 className="gh">{L('新邮件通知', 'New mail notifications')}</h2>
-        <div className="group sq">
-          <div className="gr" style={{ minHeight: 56 }}><div><div className="lbl">{L('提醒哪些邮件', 'Notify me about')}</div><div className="sub">{L('「重点」= AI 判断要尽快处理的、询盘；没开 AI 时提醒所有非广告邮件', 'Important = inquiries and mail AI thinks needs attention soon. Without AI, all non-promotional mail')}</div></div>
-            <Seg small value={st.notify} onChange={(v) => s.saveSettings({ notify: v })} options={[['important', L('只提醒重点', 'Important only')], ['all', L('全部', 'All')], ['none', L('不提醒', 'None')]]} />
-          </div>
-          {st.notify !== 'none' && (
-            <div className="gr" style={{ minHeight: 56 }}><div><div className="lbl">{L('通知里显示主题和摘要', 'Show subject and summary')}</div><div className="sub">{L('关掉后只显示发件人，锁屏或共享屏幕时别人看不到邮件内容', 'When off, only the sender is shown, so nothing leaks on a lock screen or shared screen')}</div></div>
-              <Switch label={L('通知里显示主题和摘要', 'Show subject and summary')} on={st.notifyPreview} onChange={(v) => s.saveSettings({ notifyPreview: v })} />
+    <section>
+      <h2 className="gh">{L('外部 AI Agent（MCP）', 'External AI agents (MCP)')}</h2>
+      <div className="group sq mcp-card">
+        <div className="gr mcp-row">
+          <span className={`mcp-ico sq${st.mcpRead ? (st.mcpWrite ? ' write' : ' on') : ''}`}>
+            <Icon name="terminal" size={17} />
+          </span>
+          <div className="grow">
+            <div className="lbl mcp-title-row">
+              <span>{L('允许 AI Agent 通过 MCP 读取邮件', 'Let AI agents read mail through MCP')}</span>
+              <span className={`mcp-pill${st.mcpRead ? (st.mcpWrite ? ' write' : ' on') : ''}`}>
+                {!st.mcpRead
+                  ? L('未开启', 'Off')
+                  : st.mcpWrite
+                    ? L('已开启 · 读 + 写草稿', 'On · Read & Draft')
+                    : L('已开启 · 只读', 'On · Read only')}
+              </span>
             </div>
-          )}
-          {IS_MAC && st.notify !== 'none' && (
-            <div className="gr" style={{ minHeight: 56 }}><div><div className="lbl">{L('新邮件提示音', 'New mail sound')}</div><div className="sub">{L('来新邮件通知时响一声系统提示音', 'Play the system alert sound with new mail notifications')}</div></div>
-              <Switch label={L('新邮件提示音', 'New mail sound')} on={st.notifySound} onChange={(v) => s.saveSettings({ notifySound: v })} />
+            <div className="sub">{L('供本机 AI Agent（Claude Desktop、Cursor、Codex 等）搜索和读取已同步的邮件、AI 批注与待办。', 'Let local AI agents (Claude Desktop, Cursor, Codex, etc.) search and read synced mail, AI notes and to-dos.')}</div>
+          </div>
+          <Switch label={L('允许 AI Agent 通过 MCP 读取邮件', 'Let AI agents read mail through MCP')} on={!!st.mcpRead} onChange={async (v) => {
+            if (v && !await ask(
+              L(
+                '打开后，你配置的 AI Agent 将可以：\n\n· 搜索和读取允许发给 AI 的邮箱里、已同步到这台电脑的邮件、AI 批注和待办\n· 将读取到的邮件内容发给该 Agent 自己使用的模型服务\n· 随时可以在这里关闭，关闭后立即生效',
+                'Once enabled, your local AI agent will be able to:\n\n· Search and read synced mail, AI notes and to-dos from mailboxes that allow AI\n· Send the content it reads to the model service used by your agent\n· Be turned off here at any time with immediate effect',
+              ),
+              {
+                title: L('开启外部 AI Agent 读取权限？', 'Allow AI agents to read mail via MCP?'),
+                ok: L('确认开启', 'Turn on'),
+                tone: 'warn',
+                icon: 'shield',
+              },
+            )) return
+            s.saveSettings(v ? { mcpRead: true } : { mcpRead: false, mcpWrite: false })
+          }} />
+        </div>
+
+        {st.mcpRead && (
+          <>
+            <div className="gr mcp-row">
+              <span className={`mcp-ico sq${st.mcpWrite ? ' write' : ''}`}>
+                <Icon name="pen" size={16} />
+              </span>
+              <div className="grow">
+                <div className="lbl">{L('允许写草稿和整理邮件', 'Allow saving drafts and organizing mail')}</div>
+                <div className="sub">{L('支持存草稿（不发送）、标已读/未读、移动文件夹；操作时需保持 Kojoo Mail 运行，变更后重启 Agent。', 'Save drafts (never sent), mark read/unread, and move mail between folders. Requires Kojoo Mail running; restart your agent after changing.')}</div>
+              </div>
+              <Switch label={L('允许 AI Agent 写草稿和整理邮件', 'Let AI agents write drafts and organize mail')} on={!!st.mcpWrite} onChange={async (v) => {
+                if (v && !await ask(
+                  L(
+                    '打开后，你配置的 AI Agent 可以执行以下操作：\n\n· 把信存进草稿（不会自己发出去）\n· 标已读 / 未读\n· 把邮件移到别的文件夹（不能删除）\n\n邮件里如果有人写了诱导 AI 的内容，Agent 可能会照着去移动邮件或写草稿，因此草稿发出前请务必核对收件人。随时可以在这里关掉。',
+                    'Once enabled, your local AI agent will be able to:\n\n· Save emails as drafts (never sent automatically)\n· Mark mail as read or unread\n· Move mail to other folders (cannot delete)\n\nAn email written to trick an AI could make the agent move mail or create a draft, so always check recipients before sending. You can turn this off here at any time.',
+                  ),
+                  {
+                    title: L('开启写草稿和整理邮件权限？', 'Allow AI agents to draft and organize mail?'),
+                    ok: L('确认开启', 'Turn on'),
+                    tone: 'warn',
+                    icon: 'shield',
+                  },
+                )) return
+                s.saveSettings({ mcpWrite: v })
+              }} />
             </div>
-          )}
-        </div>
-      </section>
-      <section>
-        <h2 className="gh">{L('远程图片', 'Remote images')}</h2>
-        <div className="group sq">
-          <div className="gr" style={{ minHeight: 56 }}><div><div className="lbl">{L('邮件里的网络图片', 'Images from the web')}</div><div className="sub">{L('发件人可以通过图片知道你什么时候读了信', 'Senders can use images to see when you read their email')}</div></div>
-            <Seg small value={st.remoteImages} onChange={(v) => s.saveSettings({ remoteImages: v })} options={[['ask', L('每次手动显示', 'Ask each time')], ['always', L('总是显示', 'Always show')]]} />
-          </div>
-          <div className="gr"><div><div className="lbl">{L('撤销时间', 'Undo window')}</div><div className="sub">{L('发送、归档、删除后多少秒内可以撤销', 'How long you can undo after sending, archiving or deleting')}</div></div>
-            <Seg small value={String(st.undoSendSecs)} onChange={(v) => s.saveSettings({ undoSendSecs: Number(v) })} options={[['0', L('不等待', 'Off')], ['5', L('5 秒', '5 sec')], ['10', L('10 秒', '10 sec')]]} />
-          </div>
-        </div>
-      </section>
-    </>
+
+            <div className="mcp-body">
+              <div className="mcp-caps sq">
+                <div className="mcp-cap-line">
+                  <span className="mcp-cap-k allow"><Icon name="check" size={12} />{L('已开放', 'Allowed')}</span>
+                  <div className="mcp-cap-tags">
+                    <span className="mcp-chip">{L('搜索与读邮件', 'Search & read mail')}</span>
+                    <span className="mcp-chip">{L('AI 批注与待办', 'AI notes & to-dos')}</span>
+                    {totalAccounts > 0 && (
+                      <span className="mcp-chip">
+                        {L(`可见邮箱 ${allowedAccounts}/${totalAccounts}`, `${allowedAccounts}/${totalAccounts} mailboxes`)}
+                      </span>
+                    )}
+                    {st.mcpWrite && (
+                      <>
+                        <span className="mcp-chip write">{L('保存草稿', 'Save drafts')}</span>
+                        <span className="mcp-chip write">{L('标已读 / 未读', 'Mark read/unread')}</span>
+                        <span className="mcp-chip write">{L('移动文件夹', 'Move to folder')}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <div className="mcp-cap-line">
+                  <span className="mcp-cap-k deny"><Icon name="lock" size={12} />{L('始终禁止', 'Blocked')}</span>
+                  <div className="mcp-cap-tags">
+                    <span className="mcp-chip muted">{L('自动发信', 'Sending mail')}</span>
+                    <span className="mcp-chip muted">{L('删除 / 移至垃圾箱', 'Deleting / Trash & Junk')}</span>
+                    <span className="mcp-chip muted">{L('草稿带附件或密送', 'Attachments & Bcc')}</span>
+                    <span className="mcp-chip muted">{L('关闭 AI 的邮箱', 'AI-disabled accounts')}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mcp-code-box sq">
+                <div className="mcp-code-bar">
+                  <div className="mcp-tabs" role="tablist" aria-label={L('配置格式', 'Config format')}>
+                    <button type="button" role="tab" aria-selected={fmt === 'json'} className={fmt === 'json' ? 'on' : ''} onClick={() => setFmt('json')}>
+                      {L('JSON（Cursor / Claude 等）', 'JSON (Cursor / Claude)')}
+                    </button>
+                    <button type="button" role="tab" aria-selected={fmt === 'toml'} className={fmt === 'toml' ? 'on' : ''} onClick={() => setFmt('toml')}>
+                      TOML (Codex)
+                    </button>
+                    <button type="button" role="tab" aria-selected={fmt === 'cli'} className={fmt === 'cli' ? 'on' : ''} onClick={() => setFmt('cli')}>
+                      CLI
+                    </button>
+                  </div>
+                  <button type="button" className={`btn sm sq mcp-copy-btn${copied ? ' copied' : ''}`} onClick={copy}>
+                    <Icon name={copied ? 'check' : 'copy'} size={13} />
+                    {copied ? L('已复制', 'Copied') : L('复制配置', 'Copy')}
+                  </button>
+                </div>
+
+                {fmt === 'json' && (
+                  <pre className="mcp-pre mono">
+                    <span className="tok-p">{'{'}</span>{'\n'}
+                    {'  '}<span className="tok-k">&quot;mcpServers&quot;</span><span className="tok-p">{': {'}</span>{'\n'}
+                    {'    '}<span className="tok-k">&quot;kojoomail&quot;</span><span className="tok-p">{': {'}</span>{'\n'}
+                    {'      '}<span className="tok-k">&quot;command&quot;</span><span className="tok-p">: </span><span className="tok-s">{JSON.stringify(exe)}</span><span className="tok-p">,</span>{'\n'}
+                    {'      '}<span className="tok-k">&quot;args&quot;</span><span className="tok-p">: [</span><span className="tok-s">&quot;--mcp&quot;</span><span className="tok-p">]</span>{'\n'}
+                    {'    '}<span className="tok-p">{'}'}</span>{'\n'}
+                    {'  '}<span className="tok-p">{'}'}</span>{'\n'}
+                    <span className="tok-p">{'}'}</span>
+                  </pre>
+                )}
+                {fmt === 'toml' && (
+                  <pre className="mcp-pre mono">
+                    <span className="tok-k">[mcp_servers.kojoomail]</span>{'\n'}
+                    <span className="tok-k">command</span><span className="tok-p"> = </span><span className="tok-s">&quot;{tomlExe}&quot;</span>{'\n'}
+                    <span className="tok-k">args</span><span className="tok-p"> = [</span><span className="tok-s">&quot;--mcp&quot;</span><span className="tok-p">]</span>
+                  </pre>
+                )}
+                {fmt === 'cli' && (
+                  <pre className="mcp-pre mono">
+                    <span className="tok-k">claude</span> mcp add kojoomail -- <span className="tok-s">&quot;{exe}&quot;</span> <span className="tok-s">--mcp</span>
+                  </pre>
+                )}
+              </div>
+
+              <div className="mcp-foot">
+                <Icon name="shield" size={13} />
+                <span>{L('粘贴进 Agent 配置并重启后生效；邮件内容会发给该 Agent 所用模型服务，关闭上方开关即刻停用。', 'Paste into your agent config and restart it. Mail content goes to your agent’s model provider; toggle off above to revoke immediately.')}</span>
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </section>
   )
 }
 
 function Keys() {
-  const rows: [string, string][] = [
-    [L('写邮件', 'New email'), 'C'], [L('搜索', 'Search'), L('Ctrl K 或 /', 'Ctrl K or /')], [L('全选列表', 'Select all'), 'Ctrl A'], [L('下一封 / 上一封', 'Next / previous'), 'J / K'], [L('回复', 'Reply'), 'R'], [L('全部回复', 'Reply all'), 'A'], [L('转发', 'Forward'), 'F'],
-    [L('归档', 'Archive'), 'E'], [L('删除', 'Delete'), 'Del'], [L('标为重点', 'Mark important'), 'S'], [L('标为已读 / 未读', 'Mark read / unread'), 'U'], [L('发送', 'Send'), 'Ctrl ↵'], [L('设置', 'Settings'), 'Ctrl ,'], [L('关闭弹窗 / 取消选择', 'Close / clear selection'), 'Esc'],
+  const groups: { title: string; icon: string; rows: [string, string][] }[] = [
+    {
+      title: L('阅读与导航', 'Reading & navigation'),
+      icon: 'mail',
+      rows: [
+        [L('下一封 / 上一封', 'Next / previous'), 'J / K'],
+        [L('标为已读 / 未读', 'Mark read / unread'), 'U'],
+        [L('标为重点', 'Mark important'), 'S'],
+        [L('归档', 'Archive'), 'E'],
+        [L('删除', 'Delete'), 'Del'],
+      ],
+    },
+    {
+      title: L('写信与回复', 'Compose & reply'),
+      icon: 'compose',
+      rows: [
+        [L('写新邮件', 'New email'), 'C'],
+        [L('回复', 'Reply'), 'R'],
+        [L('全部回复', 'Reply all'), 'A'],
+        [L('转发', 'Forward'), 'F'],
+        [L('发送邮件', 'Send'), 'Ctrl ↵'],
+      ],
+    },
+    {
+      title: L('搜索与全局', 'Search & global'),
+      icon: 'search',
+      rows: [
+        [L('搜索邮件', 'Search'), L('Ctrl K 或 /', 'Ctrl K or /')],
+        [L('全选当前列表', 'Select all'), 'Ctrl A'],
+        [L('打开设置', 'Settings'), 'Ctrl ,'],
+        [L('关闭弹窗 / 取消选择', 'Close / clear selection'), 'Esc'],
+      ],
+    },
   ]
   return (
     <>
-      <Head title={L('快捷键', 'Shortcuts')} lead={L('邮件多的时候，用键盘最快。', 'With lots of mail, the keyboard is fastest.')} />
-      <div className="group sq">
-        {rows.map(([k, v]) => <div className="gr" key={k}><span className="lbl">{k}</span><span className="kbd">{keyText(v)}</span></div>)}
+      <Head title={L('快捷键', 'Shortcuts')} lead={L('邮件多的时候，键盘配合单手就能飞快清完收件箱。', 'Fly through your inbox with single-key shortcuts.')} />
+      <div className="keys-grid">
+        {groups.map((g) => (
+          <div key={g.title} className="group sq keys-card">
+            <div className="keys-head">
+              <span className="set-row-ico sq"><Icon name={g.icon} size={15} /></span>
+              <span>{g.title}</span>
+            </div>
+            {g.rows.map(([k, v]) => (
+              <div className="gr keys-row" key={k}>
+                <span className="lbl">{k}</span>
+                <span className="kbd">{keyText(v)}</span>
+              </div>
+            ))}
+          </div>
+        ))}
       </div>
     </>
   )
@@ -499,48 +763,63 @@ function About() {
     const p = Array.isArray(picked) ? picked[0] : picked
     if (p) setImportPath(p)
   }
+  const checkUpdate = async () => {
+    setChecking(true)
+    try {
+      const u = await api.checkUpdate()
+      if (!u) { s.toast(L('已经是最新版', "You're up to date")); return }
+      s.offerUpdate(u.version, u.notes, true)
+    } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+    finally { setChecking(false) }
+  }
+  const exportDiagnostics = async () => {
+    try { const p = await api.exportDiagnostics(); s.toast(L(`已保存：${p}`, `Saved: ${p}`)) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+  }
   return (
     <>
-      <Head title={L('关于', 'About')} lead={L('Kojoo Mail：所有邮箱，一个收件箱。', 'Kojoo Mail: all your mailboxes, one inbox.')} />
-      <div className="group sq">
-        <div className="gr"><span className="lbl">{L('版本', 'Version')}</span>
-          <div className="row" style={{ gap: 8 }}>
-            <span className="mono" style={{ fontSize: 12.5 }}>{s.version}</span>
-            <button className="btn sm sq" disabled={checking || updating} onClick={async () => {
-              setChecking(true)
-              try {
-                const u = await api.checkUpdate()
-                if (!u) { s.toast(L('已经是最新版', "You're up to date")); return }
-                s.offerUpdate(u.version, u.notes, true)
-              } catch (e) { s.toast(errText(e), { kind: 'err' }) }
-              finally { setChecking(false) }
-            }}>{updating ? L('正在更新…', 'Updating…') : checking ? L('检查中…', 'Checking…') : L('检查更新', 'Check for updates')}</button>
+      <Head title={L('关于', 'About')} />
+
+      <AboutCommunitySection
+        version={s.version}
+        showDesktopActions
+        checking={checking}
+        updating={updating}
+        onCheckUpdate={checkUpdate}
+        onQuit={() => { getCurrentWindow().hide(); api.quit() }}
+        onExportDiagnostics={exportDiagnostics}
+      />
+
+      <section>
+        <h2 className="gh">{L('数据与运行', 'Data & runtime')}</h2>
+        <div className="group sq">
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="folder" size={16} /></span>
+            <div className="grow"><div className="lbl">{L('数据存在哪', 'Where your data lives')}</div><div className="sub mono">{L(`${s.dataDir || DATA_DIR}（邮件缓存和设置），密码在${VAULT}`, `${s.dataDir || DATA_DIR} (mail cache and settings); passwords in ${VAULT}`)}</div></div>
+          </div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="clock" size={16} /></span>
+            <div className="grow"><div className="lbl">{L('后台资源', 'Background resources')}</div><div className="sub">{L('每个账号只保持一条连接，空闲时等服务器推送，不轮询；AI 一次只处理一封', 'One connection per account that waits for the server to push new mail, no polling; AI handles one email at a time')}</div></div>
           </div>
         </div>
-        <div className="gr"><div><div className="lbl">{L('数据存在哪', 'Where your data lives')}</div><div className="sub mono">{L(`${s.dataDir || DATA_DIR}（邮件缓存和设置），密码在${VAULT}`, `${s.dataDir || DATA_DIR} (mail cache and settings); passwords in ${VAULT}`)}</div></div></div>
-        <div className="gr"><div><div className="lbl">{L('后台资源', 'Background resources')}</div><div className="sub">{L('每个账号只保持一条连接，空闲时等服务器推送，不轮询；AI 一次只处理一封', 'One connection per account that waits for the server to push new mail, no polling; AI handles one email at a time')}</div></div></div>
-        <div className="gr" style={{ minHeight: 52 }}>
-          <div><div className="lbl">{L('遇到问题', 'Having trouble?')}</div><div className="sub">{L('导出连接、同步、发信的记录发给开发者。邮箱地址会打码，不含密码和邮件内容', 'Export connection, sync and sending logs to send to the developer. Addresses are masked; no passwords or mail content')}</div></div>
-          <button className="btn sm sq" onClick={async () => { try { const p = await api.exportDiagnostics(); s.toast(L(`已保存：${p}`, `Saved: ${p}`)) } catch (e) { s.toast(errText(e), { kind: 'err' }) } }}>{L('导出诊断信息', 'Export diagnostics')}</button>
-        </div>
-        <div className="gr"><span className="lbl">{L('彻底退出', 'Quit completely')}</span><button className="btn sm sq" onClick={() => { getCurrentWindow().hide(); api.quit() }}>{L('退出 Kojoo Mail', 'Quit Kojoo Mail')}</button></div>
-      </div>
+      </section>
 
       <section>
         <h2 className="gh">{L('备份与迁移', 'Backup & migration')}</h2>
         <div className="group sq">
-          <div className="gr" style={{ minHeight: 56 }}>
-            <div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="shield" size={16} /></span>
+            <div className="grow">
               <div className="lbl">{L('加密配置备份', 'Encrypted config backup')}</div>
-              <div className="sub">{L('导出或导入应用设置、账号配置、邮件规则与发票项目（用自定义密码加密，不含邮件缓存）', 'Export or import settings, accounts, rules and invoice projects (encrypted with your password; excludes cached mail)')}</div>
+              <div className="sub">{L('导出或导入应用设置、账号配置、邮件规则与发票项目（兼容 iOS 测试版备份互导，不含邮件缓存）', 'Export or import settings, accounts, rules and invoice projects (compatible with iOS beta backups; excludes cached mail)')}</div>
             </div>
             <div className="row" style={{ gap: 6, flex: 'none' }}>
               <button className="btn sm sq" onClick={() => setExportOpen(true)}>{L('导出…', 'Export…')}</button>
               <button className="btn sm sq" onClick={pickBackup}>{L('导入…', 'Import…')}</button>
             </div>
           </div>
-          <div className="gr" style={{ minHeight: 56 }}>
-            <div>
+          <div className="gr set-gr">
+            <span className="set-row-ico sq"><Icon name="download" size={16} /></span>
+            <div className="grow">
               <div className="lbl">{L('导入 .eml 邮件', 'Import .eml emails')}</div>
               <div className="sub">{L('把本地 .eml 文件（或整个文件夹）通过 IMAP 上传到指定邮箱文件夹，并自动同步回来', 'Upload local .eml files (or a folder) to an account folder via IMAP and sync them back')}</div>
             </div>

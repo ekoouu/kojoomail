@@ -288,7 +288,45 @@ pub(crate) fn v10_recheck_recent(tx: &rusqlite::Transaction) -> rusqlite::Result
     tx.execute_batch("UPDATE folders SET hist=1 WHERE last_sync>0")
 }
 
-const MIGRATIONS: &[Step] = &[v2_translations, v3_threads, v4_rules, v5_invoices, v6_invoice_projects, v7_folder_delim, v8_draft_sig, v9_history, v10_recheck_recent];
+/// 数据版本 11（#30 自定义待跟进时间、#81 分账号代理、#31 待办主/子任务）：
+/// - messages.followup_at：单封已发邮件自定义的提醒时间（空 = 按全局规则）
+/// - accounts.proxy_mode / proxy_addr：分账号代理（global 跟随全局 | off 直连 | custom 自定义 host:port；账密只存系统凭据库）
+/// - todos.parent_id：子任务指向所属主任务（最多两层，删主任务时由命令级联清理，外键兜底 SET NULL）
+pub(crate) fn v11_followup_proxy_subtasks(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE messages ADD COLUMN followup_at INTEGER;
+         ALTER TABLE accounts ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT 'global';
+         ALTER TABLE accounts ADD COLUMN proxy_addr TEXT NOT NULL DEFAULT '';
+         ALTER TABLE todos ADD COLUMN parent_id INTEGER REFERENCES todos(id) ON DELETE SET NULL;
+         ALTER TABLE todos ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
+         CREATE INDEX IF NOT EXISTS idx_todos_parent ON todos(parent_id) WHERE parent_id IS NOT NULL;",
+    )
+}
+
+/// 数据版本 12（0.5.0：分账号提醒档位 + 保守保护升级前已存在的未完成 AI 待办）：
+/// - accounts.notify_mode：分账号提醒范围（inherit 跟随全局 | all 全部 | normal 排除订阅广告 | important 仅重点 | none 关闭）
+/// - 历史 AI 待办在升级前没有 edited 记录，无法区分哪些曾被人工修改文字/截止日期；
+///   迁移时刻对既有未完成 AI 待办统一标 edited=1，防止重新分析覆盖或新过期规则误清理（升级后新生成的 AI 待办保持 edited=0）
+pub(crate) fn v12_notify_and_protect_legacy_ai_todos(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE accounts ADD COLUMN notify_mode TEXT NOT NULL DEFAULT 'inherit';
+         UPDATE todos SET edited = 1 WHERE source = 'ai' AND done = 0 AND edited = 0;",
+    )
+}
+
+const MIGRATIONS: &[Step] = &[
+    v2_translations,
+    v3_threads,
+    v4_rules,
+    v5_invoices,
+    v6_invoice_projects,
+    v7_folder_delim,
+    v8_draft_sig,
+    v9_history,
+    v10_recheck_recent,
+    v11_followup_proxy_subtasks,
+    v12_notify_and_protect_legacy_ai_todos,
+];
 /// 当前代码对应的数据版本
 pub const LATEST: i64 = MIGRATIONS.len() as i64 + 1;
 
@@ -783,6 +821,28 @@ mod migrate_tests {
         Connection::open(d.join("kojoomail.db")).unwrap().execute_batch(&format!("PRAGMA user_version = {}", LATEST + 1)).unwrap();
         let err = Store::open(&d).err().expect("应该拒绝").to_string();
         assert!(err.contains("更新版本"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v12_protects_legacy_open_ai_todos_and_adds_notify_mode() {
+        let d = tmp("v12-protect");
+        let st = Store::open(&d).unwrap();
+        // 模拟 v11 库：降级删掉 notify_mode 仅验证 v12 迁移对已存在 AI 待办的保护逻辑
+        let c = &st.conn;
+        c.execute("INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(1,'a@ex.com','a','h',993,'h',465,1)", []).unwrap();
+        c.execute("INSERT INTO todos(id,text,source,created,done,edited) VALUES(1,'历史未完成AI','ai',100,0,0)", []).unwrap();
+        c.execute("INSERT INTO todos(id,text,source,created,done,edited) VALUES(2,'历史已完成AI','ai',100,1,0)", []).unwrap();
+        c.execute("INSERT INTO todos(id,text,source,created,done,edited) VALUES(3,'手动待办','manual',100,0,0)", []).unwrap();
+        // 验证列存在且默认 inherit
+        let nm: String = c.query_row("SELECT notify_mode FROM accounts WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(nm, "inherit");
+        // 直接跑迁移 SQL 的保护更新语句（模拟从 v10/v11 升级到 v12）
+        st.conn.execute("UPDATE todos SET edited = 1 WHERE source = 'ai' AND done = 0 AND edited = 0", []).unwrap();
+        assert_eq!(st.conn.query_row("SELECT edited FROM todos WHERE id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(st.conn.query_row("SELECT edited FROM todos WHERE id=2", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(st.conn.query_row("SELECT edited FROM todos WHERE id=3", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(st);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

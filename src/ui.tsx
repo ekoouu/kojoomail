@@ -6,6 +6,7 @@ import { avatarColors, initials } from './lib/format'
 import { mdPreview } from './lib/md'
 import { useApp } from './store'
 import { L } from './lib/i18n'
+import { isConfirmOpen, registerConfirmHost, settleConfirm, type ConfirmRequest } from './lib/ask'
 import { applyPane, clamp, resetPane, savePane, RESERVE, type Pane } from './lib/panes'
 
 export const isDark = () => document.documentElement.dataset.theme === 'dark'
@@ -110,9 +111,98 @@ export function MdView({ md, html: ready, className }: { md?: string; html?: str
   )
 }
 
+export function ConfirmHost() {
+  const [req, setReq] = useState<ConfirmRequest | null>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const okRef = useRef<HTMLButtonElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => registerConfirmHost(setReq), [])
+
+  useEffect(() => {
+    if (!req) return
+    // 危险操作默认聚焦「取消」，避免误按回车；一般确认聚焦主按钮
+    const target = req.tone === 'danger' ? cancelRef.current : okRef.current
+    target?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      // 确认弹窗打开期间彻底拦截底层窗口（写信窗口 Ctrl+Enter 发送、主界面单键快捷键等），将键盘焦点锁在弹窗内
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        settleConfirm('cancel')
+        return
+      }
+      if (e.key === 'Tab') {
+        const focusables = Array.from(
+          dialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [],
+        )
+        if (focusables.length > 0) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          const curIdx = focusables.indexOf(document.activeElement as HTMLElement)
+          const nextIdx = e.shiftKey
+            ? (curIdx <= 0 ? focusables.length - 1 : curIdx - 1)
+            : (curIdx < 0 || curIdx >= focusables.length - 1 ? 0 : curIdx + 1)
+          focusables[nextIdx]?.focus()
+        }
+        return
+      }
+      const inDialog = !!dialogRef.current?.contains(e.target as Node)
+      const isPlainActivate = (e.key === 'Enter' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey
+      if (inDialog && isPlainActivate) {
+        // 允许直接回车/空格触发当前聚焦的弹窗按钮，但阻止事件冒泡到底层监听器
+        e.stopImmediatePropagation()
+        return
+      }
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [req])
+
+  if (!req) return null
+  return createPortal(
+    <div className="scrim confirm-scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) settleConfirm('cancel') }}>
+      <div ref={dialogRef} className="confirm-dialog sq" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+        <div className="confirm-head">
+          <span className={`confirm-ico sq ${req.tone}`}>
+            <Icon name={req.icon} size={18} />
+          </span>
+          <h2 id="confirm-title" className="confirm-title">{req.title}</h2>
+          <button type="button" className="tb confirm-x" aria-label={L('关闭', 'Close')} onClick={() => settleConfirm(false)}>
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+
+        {req.blocks.length > 0 && (
+          <div className="confirm-body">
+            {req.blocks.map((b, i) => b.kind === 'list' ? (
+              <ul key={i} className="confirm-list sq">
+                {b.items.map((item, j) => (
+                  <li key={j}><span className="confirm-dot" aria-hidden="true" /><span>{item}</span></li>
+                ))}
+              </ul>
+            ) : (
+              <p key={i} className="confirm-p">{b.text}</p>
+            ))}
+          </div>
+        )}
+
+        <div className="confirm-foot">
+          <button ref={cancelRef} type="button" className="btn sq" onClick={() => settleConfirm('cancel')}>{req.cancel}</button>
+          {req.alt && <button type="button" className="btn sq" onClick={() => settleConfirm('alt')}>{req.alt}</button>}
+          <button ref={okRef} type="button" className={`btn primary sq${req.tone === 'danger' ? ' confirm-danger' : ''}`} onClick={() => settleConfirm('ok')}>{req.ok}</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 export function Sheet({ children, onClose, className = '', label, pinned }: { children: ReactNode; onClose: () => void; className?: string; label: string; pinned?: boolean }) {
   useEffect(() => {
-    const h = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }
+    const h = (e: KeyboardEvent) => { if (e.key === 'Escape' && !isConfirmOpen()) { e.stopPropagation(); onClose() } }
     window.addEventListener('keydown', h, true)
     return () => window.removeEventListener('keydown', h, true)
   }, [onClose])

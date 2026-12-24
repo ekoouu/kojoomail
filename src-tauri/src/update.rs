@@ -1,15 +1,21 @@
-//! 自动更新（tauri-plugin-updater）：启动 30 秒后查一次，之后每天一次。
+//! 自动更新（tauri-plugin-updater）：启动 30 秒后查一次，之后每 6 小时一次；从托盘打开窗口时距上次超过 6 小时也顺手查一次。
+//! 以前是每天一次：常驻托盘的用户最长要等一天才知道有新版（2026-12-16 发 0.4.0 后一柯自己就没收到）。每次只下载一个约 2 KB 的 latest.json
 //! 有新版只发 update-available 事件，用户点了才下载安装。更新包用 .local/updater.key 签名，公钥在 tauri.conf.json，
 //! 检查更新的地址和公钥在 tauri.conf.json 的 plugins.updater
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 
 /// 同一时刻只允许跑一次下载安装；RAII 保证出错 / 超时 / 提前返回都会清掉
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+/// 上次后台检查的时间（0 = 还没查过，启动后那 30 秒里打开窗口不另查）
+static LAST_CHECK: AtomicI64 = AtomicI64::new(0);
+/// 后台检查正在进行（定时的和打开窗口顺手的不叠在一起）
+static CHECKING: AtomicBool = AtomicBool::new(false);
+const EVERY_SECS: i64 = 6 * 3600;
 
 struct InstallGuard;
 impl Drop for InstallGuard {
@@ -63,6 +69,33 @@ async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
     Ok(u.map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone().unwrap_or_default() }))
 }
 
+/// 查一次，有新版发 update-available。失败只写日志，不打扰用户
+async fn background_check(app: &AppHandle) {
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    LAST_CHECK.store(crate::store::now(), Ordering::SeqCst);
+    match check(app).await {
+        Ok(Some(i)) => {
+            crate::applog::info(&format!("发现新版本 {}", i.version));
+            let _ = app.emit("update-available", i);
+        }
+        Ok(None) => {}
+        Err(e) => crate::applog::warn(&e),
+    }
+    CHECKING.store(false, Ordering::SeqCst);
+}
+
+/// 窗口被打开时调：已经查过、而且距上次超过 6 小时，就顺手再查一次（不等下一个定时）
+pub fn maybe_check(app: &AppHandle) {
+    let last = LAST_CHECK.load(Ordering::SeqCst);
+    if last == 0 || crate::store::now() - last < EVERY_SECS {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { background_check(&app).await });
+}
+
 /// 后台定时检查（调试版和测试实例不查）
 pub fn spawn(app: AppHandle) {
     if cfg!(debug_assertions) || std::env::var_os("KOJOOMAIL_DATA").is_some_and(|v| !v.is_empty()) {
@@ -75,15 +108,8 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            match check(&app).await {
-                Ok(Some(i)) => {
-                    crate::applog::info(&format!("发现新版本 {}", i.version));
-                    let _ = app.emit("update-available", i);
-                }
-                Ok(None) => {}
-                Err(e) => crate::applog::warn(&e),
-            }
-            tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            background_check(&app).await;
+            tokio::time::sleep(Duration::from_secs(EVERY_SECS as u64)).await;
         }
     });
 }

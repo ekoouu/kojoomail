@@ -1,6 +1,26 @@
 # 一键登录：注册谷歌 / 微软应用
 
-Gmail 和 Outlook 的一键登录（OAuth）需要 Kojoo Mail 自己有一个「客户端 ID」，由谷歌、微软发给开发者。拿到后写进 `.local/oauth.env`（不进 git），`scripts/build-installer.sh` 打包时会读进去：
+## 普通用户：直接在软件里自备 Google 客户端 ID（BYOC，免编译）
+
+官方安装包里的 Gmail 默认使用 **16 位应用专用密码**（因为 Google 对未做付费 CASA 安全评估的受限应用限制 100 位一键登录用户）。如果你用的是**禁用应用专用密码的公司 / 学校 Google Workspace 账号**、开启了「高级保护」，或者就想用一键登录，可以**免费自己建一个 Google Cloud 桌面客户端**，直接在 Kojoo Mail 界面里填入，不用重新编译：
+
+1. 打开 <https://console.cloud.google.com/>，新建一个项目（名字随意，例如 `My Kojoo Mail`）。
+2. 在顶部搜索框搜 **`Gmail API`** → 点 **启用（Enable）**。
+3. 左侧菜单进 **「Google Auth Platform（Google 身份验证平台）」**：
+   - **开始 / 品牌推广**：应用名称填 `Kojoo Mail`，支持邮箱选自己，受众选 **「外部」**（公司 / 学校 Workspace 账号如果只想自己组织用，直接选 **「内部（Internal）」**，连未验证警告页都没有！），联系邮箱填自己。
+   - **数据访问**：点「添加或移除作用域」，添加 `https://mail.google.com/`、`openid`、`.../auth/userinfo.email` 并保存。
+   - **受众**：如果是「外部」，点 **「发布应用（Publish app）」** 切到 **正式版（In production）**。
+     - 自己用不用提交谷歌审核（个人项目有 100 个免费名额，且长期有效不过期；停在「测试」模式的话授权 7 天就会过期）。
+4. 进 **「客户端（Clients）」** → **「创建客户端」** → 应用类型务必选 **「桌面应用（Desktop app）」**（**不要选 Web 应用**）→ 创建后点 **下载 JSON**（或直接复制客户端 ID 和客户端密钥）。
+5. 打开 Kojoo Mail → **添加账号 → Gmail** → 点右下角 **「改用一键登录」** → 点 **「配置自己的 Google 客户端 ID」** → 点 **「导入 JSON 文件」**（或分别粘贴 Client ID 和 Client Secret）→ 点 **「在浏览器中登录」**。
+   - 若出现「Google 尚未验证此应用」，点 **高级 → 转至 Kojoo Mail**，并勾上 Gmail 权限即可（Workspace 选「内部」的账号不会出现此提示）。
+   - Client Secret 仅加密保存在你的系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service）中，并会随账号绑定保存，不影响已添加的其他邮箱。
+
+---
+
+## 开发者 / 自行打包：编译时写入客户端 ID
+
+如果是自己编译发行版，可以把客户端 ID 写进 `.local/oauth.env`（不进 git），`scripts/build-installer.sh` 打包时会读进去：
 
 ```sh
 KOJOOMAIL_GOOGLE_CLIENT_ID=xxxx.apps.googleusercontent.com

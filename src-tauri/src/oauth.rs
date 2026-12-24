@@ -68,6 +68,69 @@ fn client(provider: &str) -> Option<(String, Option<String>)> {
     }
 }
 
+/// 校验用户自备（BYOC）的 Google OAuth 桌面客户端 ID
+pub fn validate_google_client_id(raw: &str) -> Result<String> {
+    let cid = raw.trim();
+    if cid.is_empty() {
+        anyhow::bail!("{}", crate::i18n::t("请填写 Google 客户端 ID（Client ID）", "Enter your Google Client ID"));
+    }
+    if cid.len() > 256 || cid.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("{}", crate::i18n::t("客户端 ID 格式不对（不能包含空格或换行）", "Invalid Client ID format (must not contain spaces or line breaks)"));
+    }
+    if cid.starts_with("GOCSPX-") {
+        anyhow::bail!("{}", crate::i18n::t("这看起来像是客户端密钥（Client Secret），请把它填到下面的密钥框里", "That looks like a Client Secret. Paste it into the Client Secret field below instead."));
+    }
+    if !cid.to_ascii_lowercase().ends_with(".apps.googleusercontent.com") {
+        anyhow::bail!("{}", crate::i18n::t("Google 客户端 ID 应以 .apps.googleusercontent.com 结尾", "A Google Client ID should end with .apps.googleusercontent.com"));
+    }
+    Ok(cid.to_string())
+}
+
+/// 按账号存在凭据库里的自定义 OAuth 凭据封装（仅 BYOC 账号使用；内置客户端账号仍直接存纯 refresh token 字符串，完全向后兼容）
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+struct StoredOAuth {
+    rt: String,
+    cid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cs: Option<String>,
+}
+
+pub fn encode_refresh(rt: &str, custom: Option<&(String, Option<String>)>) -> String {
+    match custom {
+        Some((cid, cs)) if !cid.is_empty() => serde_json::to_string(&StoredOAuth {
+            rt: rt.to_string(),
+            cid: cid.clone(),
+            cs: cs.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        })
+        .unwrap_or_else(|_| rt.to_string()),
+        _ => rt.to_string(),
+    }
+}
+
+pub fn decode_refresh(raw: &str) -> (String, Option<(String, Option<String>)>) {
+    if raw.starts_with('{') {
+        if let Ok(s) = serde_json::from_str::<StoredOAuth>(raw) {
+            if !s.rt.is_empty() && !s.cid.is_empty() {
+                let cs = s.cs.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+                return (s.rt, Some((s.cid, cs)));
+            }
+        }
+    }
+    (raw.to_string(), None)
+}
+
+pub fn encode_grant_refresh(g: &Grant) -> String {
+    encode_refresh(&g.refresh, g.custom_client.as_ref())
+}
+
+/// 查看已有账号当时是不是用自备（BYOC）客户端授权的；如果是，返回当时绑定的 (client_id, client_secret)
+pub fn account_custom_client(id: i64) -> Result<Option<(String, Option<String>)>, String> {
+    let Some(raw) = secret::read(&secret::account_key(id))? else {
+        return Ok(None);
+    };
+    Ok(decode_refresh(&raw).1)
+}
+
 pub fn available(provider: &str) -> bool {
     spec(provider).is_some() && client(provider).is_some()
 }
@@ -82,6 +145,8 @@ pub struct Grant {
     pub expires: i64,
     /// 登录服务器说实际给了哪些权限，空格分隔；没返回就是 None
     pub scope: Option<String>,
+    /// 本次授权若使用了用户自备（BYOC）Google 客户端，则记下来随账号一起存入凭据库，避免和内置客户端账号互相打架
+    pub custom_client: Option<(String, Option<String>)>,
 }
 
 /// 授权结果先放这里，前端拿票据来添加账号（长期授权不经过界面）
@@ -106,16 +171,26 @@ pub fn cancel() {
     }
 }
 
-/// 打开浏览器登录，等回调，换令牌，返回票据和邮箱地址
-pub async fn authorize(http: &reqwest::Client, provider: &str, hint: &str) -> Result<(String, String)> {
+/// 打开浏览器登录，完成后返回票据和邮箱地址。`custom` 仅用于 Gmail BYOC 自备客户端；`account_id` 用于已有账号重登时沿用分账号代理
+pub async fn authorize(http: &reqwest::Client, provider: &str, hint: &str, custom: Option<(String, Option<String>)>, account_id: Option<i64>) -> Result<(String, String)> {
     let sp = spec(provider).ok_or_else(|| anyhow!("{}", crate::i18n::t("这个邮箱不支持一键登录", "This mailbox doesn't support one-click sign-in")))?;
-    let (cid, csecret) = client(provider).ok_or_else(|| if crate::i18n::en() { anyhow!("This build doesn't support one-click sign-in for {} accounts", if provider == "gmail" { "Google" } else { "Microsoft" }) } else { anyhow!("这个版本暂时不支持{}账号一键登录", if provider == "gmail" { "谷歌" } else { "微软" }) })?;
+    let (cid, csecret, is_custom) = match (provider, custom) {
+        ("gmail", Some((cid, cs))) => {
+            let cid = validate_google_client_id(&cid)?;
+            let cs = cs.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            (cid, cs, true)
+        }
+        _ => {
+            let (cid, cs) = client(provider).ok_or_else(|| if crate::i18n::en() { anyhow!("This build doesn't support one-click sign-in for {} accounts", if provider == "gmail" { "Google" } else { "Microsoft" }) } else { anyhow!("这个版本暂时不支持{}账号一键登录", if provider == "gmail" { "谷歌" } else { "微软" }) })?;
+            (cid, cs, false)
+        }
+    };
     let open = |u: &str| crate::os::open_url(u).map_err(anyhow::Error::from);
-    authorize_with(http, provider, &sp, &cid, csecret.as_deref(), hint, open).await
+    authorize_with(http, provider, &sp, &cid, csecret.as_deref(), is_custom, hint, account_id, open).await
 }
 
 /// 拆出来方便测试：打开浏览器这一步由调用方给
-async fn authorize_with(http: &reqwest::Client, provider: &str, sp: &Spec, cid: &str, csecret: Option<&str>, hint: &str, open: impl FnOnce(&str) -> Result<()>) -> Result<(String, String)> {
+async fn authorize_with(http: &reqwest::Client, provider: &str, sp: &Spec, cid: &str, csecret: Option<&str>, is_custom: bool, hint: &str, account_id: Option<i64>, open: impl FnOnce(&str) -> Result<()>) -> Result<(String, String)> {
     let v4 = TcpListener::bind("127.0.0.1:0").await?;
     let port = v4.local_addr()?.port();
     // 浏览器把 localhost 解析成 IPv6 时也能接到
@@ -200,14 +275,15 @@ async fn authorize_with(http: &reqwest::Client, provider: &str, sp: &Spec, cid: 
     if !sp.consent.is_empty() {
         form.push(("scope", sp.scope));
     }
-    let t = token_call(http, sp.token_url, &form).await.map_err(|e| anyhow!("{}", e.msg))?;
+    let t = token_call(account_id, http, sp.token_url, &form).await.map_err(|e| anyhow!("{}", e.msg))?;
     let refresh = t.refresh.ok_or_else(|| anyhow!("{}", crate::i18n::t("没有拿到长期授权，请重新登录一次", "Didn't get lasting access. Please sign in again.")))?;
     let email = t.id_token.as_deref().and_then(email_from_id_token).ok_or_else(|| anyhow!("{}", crate::i18n::t("没有拿到邮箱地址，请重试", "Couldn't get the email address. Please try again.")))?;
     let ticket = format!("t{}-{}", TICKET_SEQ.fetch_add(1, Ordering::Relaxed), rand_b64(8));
     let mut p = PENDING.lock().unwrap();
     let map = p.get_or_insert_with(HashMap::new);
     map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1800));
-    map.insert(ticket.clone(), (Grant { provider: provider.into(), email: email.clone(), refresh, access: t.access, expires: t.expires, scope: t.scope.clone() }, Instant::now()));
+    let custom_client = is_custom.then(|| (cid.to_string(), csecret.map(String::from)));
+    map.insert(ticket.clone(), (Grant { provider: provider.into(), email: email.clone(), refresh, access: t.access, expires: t.expires, scope: t.scope.clone(), custom_client }, Instant::now()));
     Ok((ticket, email))
 }
 
@@ -309,9 +385,13 @@ struct Tokens {
     scope: Option<String>,
 }
 
-async fn token_call(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) -> Result<Tokens, TokenErr> {
+async fn token_call(account_id: Option<i64>, http: &reqwest::Client, url: &str, form: &[(&str, &str)]) -> Result<Tokens, TokenErr> {
     let net = |m: String| TokenErr { auth: false, msg: m };
+    if let Err(msg) = crate::net::ensure_proxy_ok_url(account_id, url) {
+        return Err(net(msg));
+    }
     let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+    let client = crate::net::account_http(http, account_id);
     let send = |c: &reqwest::Client| {
         c.post(url)
             .header("Content-Type", "application/x-www-form-urlencoded")
@@ -319,9 +399,9 @@ async fn token_call(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) ->
             .timeout(Duration::from_secs(30))
             .send()
     };
-    let r = match send(http).await {
+    let r = match send(&client).await {
         Ok(r) => r,
-        Err(e) if crate::net::http_fallback_direct(url, &e) => {
+        Err(e) if crate::net::http_fallback_direct_for(account_id, url, &e) => {
             // 代理那一次为什么不行也记下来：直连多半也连不上（国内直连谷歌），只留直连的报错就看不出是代理的问题
             crate::applog::info(&format!("登录换令牌经系统代理失败（{}），改直连再试", crate::net::why(&e)));
             send(crate::net::http_direct()).await.map_err(|e2| {
@@ -330,7 +410,7 @@ async fn token_call(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) ->
             })?
         }
         Err(e) => {
-            if let Some(msg) = crate::net::custom_proxy_err(url, &e) {
+            if let Some(msg) = crate::net::custom_proxy_err_for(account_id, url, &e) {
                 return Err(net(msg));
             }
             let e = crate::net::why(&e);
@@ -381,7 +461,7 @@ pub async fn graph_token(http: &reqwest::Client, id: i64) -> Result<String, Toke
 /// 添加账号时（还没有账号 id）用刚拿到的长期授权试换 Graph 令牌，确认用户同意了发信权限。返回令牌和过期时间
 pub async fn graph_token_from(http: &reqwest::Client, refresh: &str) -> Result<(String, i64), TokenErr> {
     let (sp, cid, csecret) = setup("outlook")?;
-    let t = token_call(http, sp.token_url, &refresh_form("outlook", &sp, &cid, csecret.as_deref(), refresh, true)).await?;
+    let t = token_call(None, http, sp.token_url, &refresh_form("outlook", &sp, &cid, csecret.as_deref(), refresh, true)).await?;
     Ok((t.access, t.expires))
 }
 
@@ -410,21 +490,29 @@ async fn token_for(http: &reqwest::Client, id: i64, provider: &str, graph: bool)
             return Ok(t);
         }
     }
-    let (sp, cid, csecret) = setup(provider)?;
-    let rt = tokio::task::spawn_blocking(move || secret::read(&secret::account_key(id)))
+    let raw = tokio::task::spawn_blocking(move || secret::read(&secret::account_key(id)))
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
         .map_err(|e| TokenErr { auth: false, msg: tr!("暂时读不到系统里保存的登录授权：{e}", "Couldn't read the saved sign-in authorization from the system just now: {e}") })?
         .ok_or_else(|| TokenErr { auth: true, msg: crate::i18n::t("没有找到登录授权，请重新登录", "No sign-in authorization found. Please sign in again.").into() })?;
-    let t = token_call(http, sp.token_url, &refresh_form(provider, &sp, &cid, csecret.as_deref(), &rt, graph)).await?;
+    let (rt, custom_client) = decode_refresh(&raw);
+    let (sp, cid, csecret) = match (provider, &custom_client) {
+        ("gmail", Some((cid, cs))) => {
+            let sp = spec("gmail").ok_or_else(|| TokenErr { auth: true, msg: crate::i18n::t("这个邮箱不支持一键登录", "This mailbox doesn't support one-click sign-in").into() })?;
+            (sp, cid.clone(), cs.clone())
+        }
+        _ => setup(provider)?,
+    };
+    let t = token_call(Some(id), http, sp.token_url, &refresh_form(provider, &sp, &cid, csecret.as_deref(), &rt, graph)).await?;
     let key = secret::account_key(id);
     // 换令牌期间账号被删了、或者用户刚重新登录过（凭据已不是刚才那个）：别拿旧的覆盖回去
     // （这一下没读到不算变了：照常把新的长期授权存下来，否则微软换过的授权就丢了）
-    if matches!(secret::read(&key), Ok(v) if v.as_deref() != Some(rt.as_str())) {
+    if matches!(secret::read(&key), Ok(v) if v.as_deref() != Some(raw.as_str())) {
         return Ok(t.access);
     }
     if let Some(new_rt) = t.refresh.as_deref().filter(|r| *r != rt) {
-        let _ = secret::set(&key, new_rt);
+        let encoded = encode_refresh(new_rt, custom_client.as_ref());
+        let _ = secret::set(&key, &encoded);
     }
     TOKENS.lock().unwrap().get_or_insert_with(HashMap::new).insert((id, graph), (t.access.clone(), t.expires));
     Ok(t.access)
@@ -540,10 +628,11 @@ mod tests {
         let _g = SERIAL.lock().await;
         let base = mock_server(false, false).await;
         let http = reqwest::Client::new();
-        let (ticket, email) = authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", Some("sec-1"), "me@gmail.com", fake_browser).await.unwrap();
+        let (ticket, email) = authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", Some("sec-1"), true, "me@gmail.com", None, fake_browser).await.unwrap();
         assert_eq!(email, "me@gmail.com");
         let g = take(&ticket).unwrap();
         assert_eq!((g.refresh.as_str(), g.access.as_str(), g.provider.as_str()), ("RT", "AT", "gmail"));
+        assert_eq!(g.custom_client, Some(("cid-1".into(), Some("sec-1".into()))));
         assert!(take(&ticket).is_none(), "票据只能用一次");
     }
 
@@ -552,11 +641,11 @@ mod tests {
         let _g = SERIAL.lock().await;
         let http = reqwest::Client::new();
         let base = mock_server(true, false).await;
-        let e = authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", Some("sec-1"), "", fake_browser).await.unwrap_err();
+        let e = authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", Some("sec-1"), false, "", None, fake_browser).await.unwrap_err();
         assert!(e.to_string().contains("取消了授权"), "{e}");
         // state 对不上的回调（伪造的）被忽略，登录继续等；这里等一会儿再取消
         let base = mock_server(false, true).await;
-        let t = tokio::spawn(async move { authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", Some("sec-1"), "", fake_browser).await });
+        let t = tokio::spawn(async move { authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", Some("sec-1"), false, "", None, fake_browser).await });
         tokio::time::sleep(Duration::from_millis(800)).await;
         cancel();
         assert_eq!(t.await.unwrap().unwrap_err().to_string(), "已取消");
@@ -568,7 +657,7 @@ mod tests {
         let http = reqwest::Client::new();
         let base = mock_server(false, false).await;
         // 浏览器什么都不做（用户没去登录），然后在界面上点了取消
-        let t = tokio::spawn(async move { authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", None, "", |_| Ok(())).await });
+        let t = tokio::spawn(async move { authorize_with(&http, "gmail", &mock_spec(&base), "cid-1", None, false, "", None, |_| Ok(())).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
         cancel();
         let e = t.await.unwrap().unwrap_err();
@@ -578,9 +667,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_grant_is_auth_error() {
         let base = mock_server(false, false).await;
-        let e = token_call(&reqwest::Client::new(), &format!("{base}/token"), &[("grant_type", "refresh_token")]).await.err().unwrap();
+        let e = token_call(None, &reqwest::Client::new(), &format!("{base}/token"), &[("grant_type", "refresh_token")]).await.err().unwrap();
         assert!(e.auth && e.msg.contains("重新登录"), "{}", e.msg);
-        let e = token_call(&reqwest::Client::new(), "http://127.0.0.1:1/token", &[]).await.err().unwrap();
+        let e = token_call(None, &reqwest::Client::new(), "http://127.0.0.1:1/token", &[]).await.err().unwrap();
         assert!(!e.auth, "连不上是网络问题，不是授权失效");
     }
 
@@ -595,7 +684,7 @@ mod tests {
             }
         }
         for (h, p, tls) in [("smtp.gmail.com", 465, true), ("smtp.office365.com", 587, false)] {
-            let c = crate::smtp::SmtpCfg { host: h.into(), port: p, tls, username: "nobody@example.com".into(), password: "bad-token".into(), oauth: true };
+            let c = crate::smtp::SmtpCfg { account_id: None, host: h.into(), port: p, tls, username: "nobody@example.com".into(), password: "bad-token".into(), oauth: true };
             let e = crate::smtp::test(&c).await.unwrap_err().to_string();
             assert!(crate::smtp::is_auth_fail(&e), "{h}: {e}");
             println!("{h}: {e}");
@@ -608,5 +697,34 @@ mod tests {
         assert_eq!(v.len(), 43);
         let c = B64.encode(Sha256::digest(v.as_bytes()));
         assert!(c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'));
+    }
+
+    #[test]
+    fn custom_oauth_refresh_roundtrip_and_legacy_compat() {
+        // 内置客户端老账号：原样纯字符串，不包 JSON
+        assert_eq!(encode_refresh("1//04plain", None), "1//04plain");
+        assert_eq!(decode_refresh("1//04plain"), ("1//04plain".into(), None));
+
+        // BYOC 账号：封装 JSON 并完整还原
+        let custom = ("12345-abc.apps.googleusercontent.com".to_string(), Some("GOCSPX-secret".to_string()));
+        let enc = encode_refresh("1//04byoc", Some(&custom));
+        assert!(enc.starts_with('{'));
+        assert_eq!(decode_refresh(&enc), ("1//04byoc".into(), Some(custom)));
+
+        // 坏 JSON 或缺关键字段时安全降级为普通令牌，不 panic
+        assert_eq!(decode_refresh("{not-json"), ("{not-json".into(), None));
+        assert_eq!(decode_refresh(r#"{"rt":"","cid":"x"}"#), (r#"{"rt":"","cid":"x"}"#.into(), None));
+    }
+
+    #[test]
+    fn validate_google_client_id_checks() {
+        assert_eq!(
+            validate_google_client_id("  12345-abc.apps.googleusercontent.com \n").unwrap(),
+            "12345-abc.apps.googleusercontent.com"
+        );
+        assert!(validate_google_client_id("").is_err());
+        assert!(validate_google_client_id("GOCSPX-123456").is_err());
+        assert!(validate_google_client_id("bad id.apps.googleusercontent.com").is_err());
+        assert!(validate_google_client_id("user@gmail.com").is_err());
     }
 }

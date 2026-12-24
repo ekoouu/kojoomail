@@ -5,7 +5,7 @@ import ReactDOM from 'react-dom/client'
 import './styles.css'
 import { api, on, type Status, type DraftIn, type MsgFull } from './lib/api'
 import { curRow, useApp, composeSaver } from './store'
-import { Loader, Splitter, Toasts, isTyping } from './ui'
+import { ConfirmHost, Loader, Splitter, Toasts, isTyping } from './ui'
 import { IS_MAC } from './lib/platform'
 import TitleBar from './views/TitleBar'
 import Sidebar from './views/Sidebar'
@@ -20,6 +20,7 @@ import Welcome from './views/Welcome'
 import { AddAccount, RepairAccount } from './views/AccountSheets'
 import { GuideSheet } from './views/Guide'
 import UpdateCard from './views/UpdateCard'
+import { CommunityPromptCard, QQGroupHost } from './views/Community'
 import { LockScreen } from './views/Lock'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { L } from './lib/i18n'
@@ -179,6 +180,9 @@ function App() {
       {s.repairAccount && <RepairAccount />}
       <GuideSheet />
       <UpdateCard />
+      <CommunityPromptCard />
+      <QQGroupHost />
+      <ConfirmHost />
       <Toasts />
     </div>
   )

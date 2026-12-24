@@ -5,9 +5,10 @@ import DOMPurify from 'dompurify'
 import { Icon } from '../icons'
 import { curRow, useApp } from '../store'
 import { api, errText, on, type Att, type MsgFull, type MsgLite } from '../lib/api'
+import { todoParentStats, toggleTodoDone } from '../lib/todoActions'
 import { addrText, fullTime, shortTime, size } from '../lib/format'
 import { Avatar, Empty, Kojoo, Loader, TipText, isTyping, useMenu } from '../ui'
-import { laterOptions, mailMenu } from './MailList'
+import { followupOptions, laterOptions, mailMenu } from './MailList'
 import { IS_WEBKIT, keyText } from '../lib/platform'
 import { L, EN, catLabel, plural } from '../lib/i18n'
 
@@ -103,7 +104,7 @@ export default function Reader() {
         </div>
 
         {m.code && m.role !== 'sent' && m.role !== 'drafts' && <CodeNote code={m.code} />}
-        {s.view.kind === 'followup' && m.role === 'sent' && !s.search && <FollowNote m={m} />}
+        {m.role === 'sent' && !s.search && !m.followupOff && !m.followupReplied && (s.view.kind === 'followup' || !!m.followupAt) && <FollowNote m={m} />}
         <AiCard m={m} />
 
         {m.atts.length > 0 && (
@@ -282,30 +283,55 @@ function CodeNote({ code }: { code: string }) {
   )
 }
 
-/** 待跟进：发出几天对方没回。可以让 AI 写一封跟进，或者不再提醒 */
+/** 待跟进：发出几天对方没回，或已设自定义跟进时间。可以让 AI 写一封跟进、改跟进时间，或不再提醒 */
 function FollowNote({ m }: { m: MsgFull }) {
   const s = useApp()
+  const menu = useMenu()
   const [busy, setBusy] = useState(false)
   const days = Math.max(1, Math.floor((Date.now() / 1000 - m.date) / 86400))
   const to = m.to.map((a) => a.email).join(', ')
   const acc = s.accounts.find((a) => a.id === m.accountId)
+  const whoName = m.to[0]?.name || m.to[0]?.email || L('对方', 'them')
+  const scheduledFuture = !!m.followupAt && m.followupAt * 1000 > Date.now()
   const write = async () => {
     if (!s.aiConfigured || (acc && !acc.aiAllowed)) { s.openCompose('reply', m, { prefill: { to } }); return }
     setBusy(true)
     try { const body = await api.aiFollowup(m.id); s.openCompose('reply', m, { prefill: { to, body } }) } catch (e) { s.toast(errText(e), { kind: 'err' }) } finally { setBusy(false) }
   }
-  const skip = async () => {
+  const setTime = async (ts: number | null, label: string) => {
     try {
-      await api.followupSet(m.id, true)
-      s.toast(L('这封不再提醒跟进', "Won't remind you to follow up on this one"), { action: { label: L('撤销', 'Undo'), run: () => { api.followupSet(m.id, false).catch(() => {}) } }, ttl: 6000 })
+      await api.followupSet(m.id, ts === null ? { clearAt: true } : { at: ts })
+      s.reloadOpen()
+      s.refreshMeta()
+      s.toast(label)
     } catch (e) { s.toast(errText(e), { kind: 'err' }) }
   }
+  const skip = async () => {
+    try {
+      await api.followupSet(m.id, { off: true })
+      s.reloadOpen()
+      s.refreshMeta()
+      s.toast(L('这封不再提醒跟进', "Won't remind you to follow up on this one"), { action: { label: L('撤销', 'Undo'), run: () => { api.followupSet(m.id, { off: false }).then(() => { s.reloadOpen(); s.refreshMeta() }).catch(() => {}) } }, ttl: 6000 })
+    } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+  }
+  const timeMenu = (el: HTMLElement) => menu.openBelow(el, [
+    ...followupOptions().map(([label, ts]) => ({ label, icon: 'clock', run: () => setTime(ts, L(`已设跟进提醒：${label}`, `Follow-up set for ${label}`)) })),
+    ...(m.followupAt ? ['sep' as const, { label: L('恢复默认跟进规则', 'Reset to default follow-up'), run: () => setTime(null, L('已恢复默认跟进规则', 'Reset to default follow-up rule')) }] : []),
+  ])
   return (
     <div className="follow-note sq">
       <Icon name="wait" size={15} />
-      <span className="grow">{L(`发出 ${days} 天了，${m.to[0]?.name || m.to[0]?.email || '对方'}还没回。`, `Sent ${days} ${days === 1 ? 'day' : 'days'} ago. No reply from ${m.to[0]?.name || m.to[0]?.email || 'them'} yet.`)}</span>
-      <button className="btn sm sq" disabled={busy} onClick={write}>{busy ? L('正在起草…', 'Drafting…') : s.aiConfigured && acc?.aiAllowed !== false ? L('让 AI 写跟进', 'Draft follow-up with AI') : L('写跟进', 'Write follow-up')}</button>
+      <span className="grow">
+        {scheduledFuture
+          ? L(`已设跟进提醒：${fullTime(m.followupAt!)}（对方未回时提醒）。`, `Follow-up scheduled for ${fullTime(m.followupAt!)} if no reply.`)
+          : m.followupAt
+            ? L(`已到设定的跟进时间，${whoName}还没回。`, `Time to follow up — no reply from ${whoName} yet.`)
+            : L(`发出 ${days} 天了，${whoName}还没回。`, `Sent ${days} ${days === 1 ? 'day' : 'days'} ago. No reply from ${whoName} yet.`)}
+      </span>
+      <button className="btn sm sq" onClick={(e) => timeMenu(e.currentTarget)}>{L('设时间', 'Schedule')}<Icon name="down" size={12} /></button>
+      {!scheduledFuture && <button className="btn sm sq" disabled={busy} onClick={write}>{busy ? L('正在起草…', 'Drafting…') : s.aiConfigured && acc?.aiAllowed !== false ? L('让 AI 写跟进', 'Draft follow-up with AI') : L('写跟进', 'Write follow-up')}</button>}
       <button className="btn link sm" onClick={skip}>{L('不用跟进', 'No follow-up needed')}</button>
+      {menu.node}
     </div>
   )
 }
@@ -401,17 +427,58 @@ function AiCard({ m }: { m: MsgFull }) {
             </div>
           )}
           {ai!.summary && <div className="ai-summary">{ai!.summary}</div>}
-          {m.todos.length > 0 && (
-            <div className="todo-mini">
-              {m.todos.map((t) => (
-                <label key={t.id} className={`todo-line${t.done ? ' done' : ''}`}>
-                  <input type="checkbox" className="check" checked={t.done} onChange={async (e) => { await api.todoSet(t.id, { done: e.target.checked }); s.reloadOpen(); s.refreshMeta() }} />
-                  <span className="grow">{t.text}</span>
-                  {t.due && !t.done && <span className="tag hot">{new Date(t.due * 1000).toDateString() === new Date().toDateString() ? L('今天', 'Today') : new Date(t.due * 1000).toLocaleDateString(EN ? 'en-US' : 'zh-CN', EN ? { month: 'short', day: 'numeric' } : { month: 'numeric', day: 'numeric' })}</span>}
-                </label>
-              ))}
-            </div>
-          )}
+          {m.todos.length > 0 && (() => {
+            const byParent = new Map<number, typeof m.todos>()
+            const ids = new Set(m.todos.map((t) => t.id))
+            const roots: typeof m.todos = []
+            for (const t of m.todos) {
+              if (t.parentId && ids.has(t.parentId)) {
+                const arr = byParent.get(t.parentId) ?? []
+                arr.push(t)
+                byParent.set(t.parentId, arr)
+              } else {
+                roots.push(t)
+              }
+            }
+            const dueTag = (due: number) => new Date(due * 1000).toDateString() === new Date().toDateString() ? L('今天', 'Today') : new Date(due * 1000).toLocaleDateString(EN ? 'en-US' : 'zh-CN', EN ? { month: 'short', day: 'numeric' } : { month: 'numeric', day: 'numeric' })
+            const renderLine = (t: (typeof m.todos)[number], isChild: boolean) => {
+              const kids = byParent.get(t.id) ?? []
+              const stats = todoParentStats(t, kids)
+              return (
+                <div key={t.id}>
+                  <label className={`todo-line${t.done ? ' done' : ''}`} style={isChild ? { paddingLeft: 24 } : undefined}>
+                    <input
+                      type="checkbox"
+                      className="check"
+                      checked={t.done}
+                      onChange={async (e) => {
+                        const ok = await toggleTodoDone(t, e.target.checked, {
+                          visibleKids: kids,
+                          onError: (msg) => s.toast(msg, { kind: 'err' }),
+                        })
+                        if (ok) {
+                          s.reloadOpen()
+                          s.refreshMeta()
+                        }
+                      }}
+                    />
+                    <span className="grow" style={stats.total > 0 ? { fontWeight: 500 } : undefined}>{t.text}</span>
+                    {stats.total > 0 && (
+                      <span
+                        className="tag"
+                        title={stats.hidden > 0 ? L(`共 ${stats.total} 个子任务（其中 ${stats.hidden} 个在其他邮件或手动添加）`, `${stats.total} subtasks total (${stats.hidden} outside this email)`) : undefined}
+                      >
+                        {stats.done}/{stats.total}
+                      </span>
+                    )}
+                    {t.due && !t.done && <span className="tag hot">{dueTag(t.due)}</span>}
+                  </label>
+                  {kids.map((k) => renderLine(k, true))}
+                </div>
+              )
+            }
+            return <div className="todo-mini">{roots.map((t) => renderLine(t, false))}</div>
+          })()}
           {ai!.reply && (
             <>
               <div className="reply-box sq">

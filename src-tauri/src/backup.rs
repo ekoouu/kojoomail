@@ -81,6 +81,12 @@ pub struct BackupAccount {
     pub ai_level: String,
     #[serde(default = "default_history")]
     pub history: i64,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub proxy_addr: String,
+    #[serde(default = "default_notify_mode")]
+    pub notify_mode: String,
 }
 
 fn default_color() -> String { "#1B4A80".into() }
@@ -90,6 +96,8 @@ fn default_auth() -> String { "password".into() }
 fn default_focus() -> String { "[\"待办\"]".into() }
 fn default_ai_level() -> String { "full".into() }
 fn default_history() -> i64 { 60 }
+fn default_proxy_mode() -> String { "global".into() }
+fn default_notify_mode() -> String { "inherit".into() }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -141,11 +149,25 @@ pub struct BackupSecrets {
     pub ai_keys: HashMap<String, String>,
     #[serde(default)]
     pub accounts: HashMap<String, String>,
+    /// 用户自备（BYOC）Google 客户端对应的 Client Secret
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_oauth_secret: Option<String>,
+    /// 全局自定义代理账密（JSON 编码，仅存系统凭据库）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_proxy_auth: Option<String>,
+    /// 分账号自定义代理账密：邮箱地址(小写) → 编码后的账密
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub account_proxy_auths: HashMap<String, String>,
 }
 
 impl BackupSecrets {
     fn any(&self) -> bool {
-        self.ai_key.as_deref().is_some_and(|k| !k.is_empty()) || self.ai_keys.values().any(|k| !k.is_empty()) || !self.accounts.is_empty()
+        self.ai_key.as_deref().is_some_and(|k| !k.is_empty())
+            || self.ai_keys.values().any(|k| !k.is_empty())
+            || !self.accounts.is_empty()
+            || self.google_oauth_secret.as_deref().is_some_and(|k| !k.is_empty())
+            || self.global_proxy_auth.as_deref().is_some_and(|k| !k.is_empty())
+            || self.account_proxy_auths.values().any(|k| !k.is_empty())
     }
 
     /// 备份里每家模型服务的密钥（老备份的那一把算 default 的）
@@ -370,7 +392,8 @@ fn collect_payload(conn: &Connection, st_settings: Settings) -> Result<(BackupPa
     let accounts: Vec<BackupAccount> = {
         let mut q = conn.prepare(
             "SELECT id, email, display_name, label, color, provider, username, imap_host, imap_port, imap_tls,
-                    smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, sort, auth, focus, ai_level, history
+                    smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, sort, auth, focus, ai_level, history,
+                    proxy_mode, proxy_addr, notify_mode
              FROM accounts ORDER BY sort, id",
         )?;
         let rows = q.query_map([], |r| {
@@ -399,6 +422,9 @@ fn collect_payload(conn: &Connection, st_settings: Settings) -> Result<(BackupPa
                     focus: r.get(18)?,
                     ai_level: r.get(19)?,
                     history: r.get(20)?,
+                    proxy_mode: r.get(21)?,
+                    proxy_addr: r.get(22)?,
+                    notify_mode: r.get(23)?,
                 },
             ))
         })?;
@@ -449,6 +475,23 @@ fn collect_payload(conn: &Connection, st_settings: Settings) -> Result<(BackupPa
     let default_account_email = st_settings.default_account.and_then(|id| id_to_email.get(&id).cloned());
     let mut clean_settings = st_settings;
     clean_settings.default_account = None;
+    // 导出前强制净化全局与分账号代理地址：绝不把旧版残留的 user:pass@host:port 带入备份（即便用户未勾选「包含密码」）
+    if clean_settings.proxy_mode == "custom" {
+        clean_settings.proxy_addr = crate::net::clean_addr(&clean_settings.proxy_addr).unwrap_or_default();
+    } else {
+        clean_settings.proxy_addr.clear();
+    }
+    let accounts: Vec<BackupAccount> = accounts
+        .into_iter()
+        .map(|mut a| {
+            if a.proxy_mode == "custom" {
+                a.proxy_addr = crate::net::clean_addr(&a.proxy_addr).unwrap_or_default();
+            } else {
+                a.proxy_addr.clear();
+            }
+            a
+        })
+        .collect();
     // 给老版本看的那五项不进备份：老版本导入时只换地址、不换密钥，会带着它本机的旧密钥去问备份里的地址。
     // 清空后老版本导入得到的是「没配 AI」，要用户自己重填；新版本导入用的是 ai_services，不受影响
     clean_settings.ai_provider.clear();
@@ -531,12 +574,27 @@ fn apply_import(conn: &mut Connection, payload: &BackupPayload, apply_settings: 
         let ai_level = if a.ai_level == "classify" { "classify" } else { "full" };
         let history = if matches!(a.history, 0 | 60 | 180 | 365) { a.history } else { 60 };
         let focus = if serde_json::from_str::<Vec<String>>(&a.focus).is_ok() { a.focus.as_str() } else { "[\"待办\"]" };
+        // 代理地址无效时：清除可能含账密的非法字符串，但保留 proxy_mode='custom'，由 net.rs 明确阻断连接而非静默绕过直连
+        let (proxy_mode, proxy_addr) = match a.proxy_mode.as_str() {
+            "off" => ("off", String::new()),
+            "custom" => match crate::net::clean_addr(&a.proxy_addr) {
+                Some(addr) => ("custom", addr),
+                None => ("custom", String::new()),
+            },
+            _ => ("global", String::new()),
+        };
+        let notify_mode = if ["inherit", "all", "normal", "important", "none"].contains(&a.notify_mode.as_str()) {
+            a.notify_mode.as_str()
+        } else {
+            "inherit"
+        };
         // 编号不让库自己取：删掉的账号的编号不能再给恢复进来的账号用（系统里可能还留着旧账号的密码）
         let new_id = crate::store::next_account_id(&tx)?;
         tx.execute(
             "INSERT INTO accounts(id, email, display_name, label, color, provider, username, imap_host, imap_port, imap_tls,
-                                  smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, sort, created, auth, focus, ai_level, history)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  smtp_host, smtp_port, smtp_tls, save_sent, ai_allowed, signature, sort, created, auth, focus, ai_level, history,
+                                  proxy_mode, proxy_addr, notify_mode)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 new_id,
                 lower,
@@ -560,6 +618,9 @@ fn apply_import(conn: &mut Connection, payload: &BackupPayload, apply_settings: 
                 focus,
                 ai_level,
                 history,
+                proxy_mode,
+                proxy_addr,
+                notify_mode,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -633,6 +694,10 @@ fn apply_import(conn: &mut Connection, payload: &BackupPayload, apply_settings: 
             s.ai_daily_limit = s.ai_daily_limit.clamp(0, 5000);
             s.undo_send_secs = s.undo_send_secs.min(30);
             s.ai_custom = s.ai_custom.trim().chars().take(500).collect();
+            s.ai_todo_expire_days = s.ai_todo_expire_days.clamp(0, 90);
+            s.followup_days = s.followup_days.clamp(1, 30);
+            s.followup_ignore = settings::clean_followup_ignore(&s.followup_ignore);
+            settings::normalize_notify(&mut s);
             settings::normalize_ai(&mut s);
             let old_ai = tx
                 .query_row("SELECT value FROM settings WHERE key='app'", [], |r| r.get::<_, String>(0))
@@ -655,16 +720,18 @@ fn apply_import(conn: &mut Connection, payload: &BackupPayload, apply_settings: 
             if s.proxy_mode == "custom" {
                 match crate::net::clean_addr(&s.proxy_addr) {
                     Some(addr) => s.proxy_addr = addr,
-                    None => {
-                        s.proxy_mode = "system".into();
-                        s.proxy_addr.clear();
-                    }
+                    // 严禁把无效的自定义代理静默降级为 system/直连：清空非法地址但保留 custom，由 net.rs 明确阻断并提示修正
+                    None => s.proxy_addr.clear(),
                 }
             } else {
                 s.proxy_addr = s.proxy_addr.trim().to_string();
             }
             if !s.mcp_read {
                 s.mcp_write = false;
+            }
+            s.google_oauth_client_id = s.google_oauth_client_id.trim().chars().take(256).collect();
+            if !s.google_oauth_client_id.is_empty() && crate::oauth::validate_google_client_id(&s.google_oauth_client_id).is_err() {
+                s.google_oauth_client_id.clear();
             }
             s.default_account = payload
                 .default_account_email
@@ -688,10 +755,18 @@ pub async fn export_backup(ctx: State<'_, Arc<Ctx>>, path: String, password: Str
     let cur_settings = settings::load(&ctx);
     // 只带密钥对得上现在地址的那几家
     let ai_ids: Vec<String> = cur_settings.ai_services.iter().filter(|x| x.key_fits()).map(|x| x.id.clone()).collect();
+    let has_google_cid = !cur_settings.google_oauth_client_id.trim().is_empty();
+    let global_proxy_addr = if cur_settings.proxy_mode == "custom" { crate::net::clean_addr(&cur_settings.proxy_addr) } else { None };
     let (mut payload, acc_ids) = {
         let st = ctx.store.lock().unwrap();
         collect_payload(&st.conn, cur_settings).map_err(|e| e.to_string())?
     };
+    let acc_proxy_addrs: HashMap<String, String> = payload
+        .accounts
+        .iter()
+        .filter(|a| a.proxy_mode == "custom")
+        .filter_map(|a| crate::net::clean_addr(&a.proxy_addr).map(|addr| (a.email.trim().to_lowercase(), addr)))
+        .collect();
     let dest = path.trim().to_string();
     let summary = tokio::task::spawn_blocking(move || -> Result<BackupSummary> {
         if include_secrets {
@@ -713,10 +788,37 @@ pub async fn export_backup(ctx: State<'_, Arc<Ctx>>, path: String, password: Str
             for (id, email) in acc_ids {
                 match secret::read(&secret::account_key(id)) {
                     Ok(Some(v)) if !v.is_empty() => {
-                        sec.accounts.insert(email, v);
+                        sec.accounts.insert(email.clone(), v);
                     }
                     Ok(_) => {}
                     Err(e) => bail!(tr!("无法读取 {email} 的已保存密码/授权，已中止导出（请先允许访问系统凭据库，或取消勾选「包含密码与密钥」）：{e}", "Couldn't read saved credentials for {email}; export aborted (grant credential store access or turn off \"Include secrets\"): {e}")),
+                }
+                if let Some(addr) = acc_proxy_addrs.get(&email) {
+                    match secret::read(&secret::account_proxy_key(id)) {
+                        Ok(Some(v)) if secret::decode_proxy_auth_for(&v, addr).is_some() => {
+                            sec.account_proxy_auths.insert(email, v);
+                        }
+                        Ok(_) => {}
+                        Err(e) => bail!(tr!("无法读取 {email} 的代理账密，已中止导出：{e}", "Couldn't read proxy credentials for {email}; export aborted: {e}")),
+                    }
+                }
+            }
+            if has_google_cid {
+                match secret::read(secret::GOOGLE_OAUTH_SECRET) {
+                    Ok(Some(v)) if !v.trim().is_empty() => {
+                        sec.google_oauth_secret = Some(v.trim().to_string());
+                    }
+                    Ok(_) => {}
+                    Err(e) => bail!(tr!("无法读取系统凭据库里的 Google 客户端密钥，已中止导出：{e}", "Couldn't read the Google Client Secret from your credential store; export aborted: {e}")),
+                }
+            }
+            if let Some(addr) = global_proxy_addr.as_deref() {
+                match secret::read(secret::PROXY_AUTH_GLOBAL) {
+                    Ok(Some(v)) if secret::decode_proxy_auth_for(&v, addr).is_some() => {
+                        sec.global_proxy_auth = Some(v);
+                    }
+                    Ok(_) => {}
+                    Err(e) => bail!(tr!("无法读取系统凭据库里的代理账密，已中止导出：{e}", "Couldn't read global proxy credentials from your credential store; export aborted: {e}")),
                 }
             }
             payload.secrets = Some(sec);
@@ -769,7 +871,23 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
         *ctx.settings_cache.lock().unwrap() = None;
         crate::ai::services_changed(&old_settings.ai_services, &settings::load(&ctx).ai_services);
     }
-    let cur_ai = settings::load(&ctx).ai_services;
+    let cur_settings_after = settings::load(&ctx);
+    let cur_ai = cur_settings_after.ai_services;
+    let cur_google_cid = cur_settings_after.google_oauth_client_id.trim().to_string();
+    let cur_proxy_mode = cur_settings_after.proxy_mode.clone();
+    let cur_proxy_addr = cur_settings_after.proxy_addr.clone();
+    let clear_stale_google_secret = db_res.settings_applied && old_settings.google_oauth_client_id.trim() != cur_google_cid;
+    let clear_stale_proxy_auth = db_res.settings_applied && (old_settings.proxy_addr != cur_proxy_addr || cur_proxy_mode != "custom");
+    let bak_google_cid = payload
+        .settings
+        .as_ref()
+        .map(|s| s.google_oauth_client_id.trim().to_string())
+        .unwrap_or_default();
+    let bak_proxy_addr = payload
+        .settings
+        .as_ref()
+        .and_then(|s| if s.proxy_mode == "custom" { crate::net::clean_addr(&s.proxy_addr) } else { None })
+        .unwrap_or_default();
     let bak_ai = payload
         .settings
         .clone()
@@ -780,21 +898,48 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
         .unwrap_or_default();
     let overwrite_ai = db_res.settings_applied;
 
-    let added_for_sec = db_res.added_accounts.clone();
+    let added_for_sec: Vec<(i64, String, Option<String>)> = {
+        let st = ctx.store.lock().unwrap();
+        db_res
+            .added_accounts
+            .iter()
+            .map(|(id, em)| {
+                let addr = st
+                    .conn
+                    .query_row("SELECT proxy_mode, proxy_addr FROM accounts WHERE id=?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .ok()
+                    .and_then(|(m, a)| if m == "custom" { crate::net::clean_addr(&a) } else { None });
+                (*id, em.clone(), addr)
+            })
+            .collect()
+    };
     let secrets_opt = payload.secrets;
     let (secrets_restored, secret_warnings, ai_restored) = tokio::task::spawn_blocking(move || {
         let mut ok = 0usize;
         let mut warn = 0usize;
         // 放回了密钥的那几家：(id, 这把密钥是给哪个接口的)
         let mut ai_restored: Vec<(String, String)> = vec![];
+        if clear_stale_google_secret {
+            secret::delete(secret::GOOGLE_OAUTH_SECRET);
+        }
+        if clear_stale_proxy_auth {
+            secret::delete(secret::PROXY_AUTH_GLOBAL);
+        }
         if let Some(sec) = secrets_opt {
+            let google_sec = sec.google_oauth_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+            let global_proxy_sec = sec.global_proxy_auth.as_deref().filter(|s| secret::decode_proxy_auth_for(s, &cur_proxy_addr).is_some()).map(String::from);
             let ai_keys = sec.ai_by_id();
             let acc_map: HashMap<String, String> = sec
                 .accounts
                 .into_iter()
                 .map(|(k, v)| (k.trim().to_lowercase(), v))
                 .collect();
-            for (id, lower_email) in added_for_sec {
+            let acc_proxy_map: HashMap<String, String> = sec
+                .account_proxy_auths
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_lowercase(), v))
+                .collect();
+            for (id, lower_email, acc_proxy_addr) in added_for_sec {
                 if let Some(val) = acc_map.get(&lower_email).filter(|v| !v.is_empty()) {
                     match secret::set(&secret::account_key(id), val) {
                         Ok(()) => {
@@ -802,6 +947,18 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
                             ok += 1;
                         }
                         Err(_) => warn += 1,
+                    }
+                }
+                if let (Some(addr), Some(val)) = (acc_proxy_addr.as_deref(), acc_proxy_map.get(&lower_email)) {
+                    if secret::decode_proxy_auth_for(val, addr).is_some() {
+                        let k = secret::account_proxy_key(id);
+                        match secret::set(&k, val) {
+                            Ok(()) => {
+                                crate::commands::mark_proxy_key_cleared(&k, false);
+                                ok += 1;
+                            }
+                            Err(_) => warn += 1,
+                        }
                     }
                 }
             }
@@ -833,6 +990,42 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
                             ok += 1
                         }
                         Err(_) => warn += 1,
+                    }
+                }
+            }
+            if let Some(gs) = google_sec {
+                if !cur_google_cid.is_empty() && cur_google_cid == bak_google_cid {
+                    let need = if overwrite_ai {
+                        true
+                    } else {
+                        match secret::read(secret::GOOGLE_OAUTH_SECRET) {
+                            Ok(None) => true,
+                            Ok(Some(v)) => v.trim().is_empty(),
+                            Err(_) => {
+                                warn += 1;
+                                false
+                            }
+                        }
+                    };
+                    if need {
+                        match secret::set(secret::GOOGLE_OAUTH_SECRET, &gs) {
+                            Ok(()) => ok += 1,
+                            Err(_) => warn += 1,
+                        }
+                    }
+                }
+            }
+            // 仅在用户明确勾选「同时覆盖应用设置」时才恢复全局代理认证，绝不静默影响现有账号的网络认证
+            if overwrite_ai {
+                if let Some(gpa) = global_proxy_sec {
+                    if cur_proxy_mode == "custom" && !cur_proxy_addr.is_empty() && cur_proxy_addr == bak_proxy_addr {
+                        match secret::set(secret::PROXY_AUTH_GLOBAL, &gpa) {
+                            Ok(()) => {
+                                crate::commands::mark_proxy_key_cleared(secret::PROXY_AUTH_GLOBAL, false);
+                                ok += 1;
+                            }
+                            Err(_) => warn += 1,
+                        }
                     }
                 }
             }
@@ -901,6 +1094,15 @@ pub async fn import_backup(app: tauri::AppHandle, ctx: State<'_, Arc<Ctx>>, path
         }
     }
 
+    // 恢复后的全局与分账号代理在启动新同步任务之前生效；若覆盖了应用设置则触发既有全局代理账号重连以启用新认证
+    settings::apply_global_proxy(&settings::load(&ctx));
+    crate::commands::load_account_proxies(&ctx);
+    if db_res.settings_applied {
+        let workers = ctx.workers.lock().unwrap();
+        for w in workers.values() {
+            w.send(mailbox::Op::Reconnect);
+        }
+    }
     for (id, _) in &db_res.added_accounts {
         let w = mailbox::spawn(ctx.inner().clone(), *id);
         ctx.workers.lock().unwrap().insert(*id, w);
@@ -968,6 +1170,9 @@ mod tests {
                     focus: "[\"待办\"]".into(),
                     ai_level: "full".into(),
                     history: 60,
+                    proxy_mode: "global".into(),
+                    proxy_addr: String::new(),
+                    notify_mode: "inherit".into(),
                 },
                 BackupAccount {
                     email: "new@example.com".into(),
@@ -990,6 +1195,9 @@ mod tests {
                     focus: "[\"询盘\"]".into(),
                     ai_level: "classify".into(),
                     history: 180,
+                    proxy_mode: "custom".into(),
+                    proxy_addr: "127.0.0.1:7890".into(),
+                    notify_mode: "important".into(),
                 },
             ],
             rules: vec![
@@ -1042,7 +1250,14 @@ mod tests {
                     date_to: String::new(),
                 },
             ],
-            secrets: Some(BackupSecrets { ai_key: Some("sk-test".into()), ai_keys: HashMap::new(), accounts: acc_sec }),
+            secrets: Some(BackupSecrets {
+                ai_key: Some("sk-test".into()),
+                ai_keys: HashMap::new(),
+                accounts: acc_sec,
+                google_oauth_secret: None,
+                global_proxy_auth: None,
+                account_proxy_auths: HashMap::new(),
+            }),
         }
     }
 
@@ -1167,6 +1382,152 @@ mod tests {
         assert_eq!(r2.rules_added, 0);
         assert_eq!(r2.invoice_projects_added, 0);
         assert!(!r2.settings_applied);
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_oauth_secret_roundtrip_and_invalid_client_id_cleared() {
+        let mut p = sample_payload();
+        p.settings.as_mut().unwrap().google_oauth_client_id = "bad-not-google-id".into();
+        p.secrets.as_mut().unwrap().google_oauth_secret = Some("GOCSPX-test".into());
+        assert!(BackupSecrets { google_oauth_secret: Some("GOCSPX-test".into()), ..Default::default() }.any());
+
+        let raw = seal(&p, "my-secret-pass", 10_000).unwrap();
+        let dec = open(&raw, "my-secret-pass").unwrap();
+        assert_eq!(dec.secrets.as_ref().unwrap().google_oauth_secret.as_deref(), Some("GOCSPX-test"));
+
+        let dir = std::env::temp_dir().join(format!("kjm-backup-byoc-{}", now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = crate::store::Store::open(&dir).unwrap();
+        apply_import(&mut st.conn, &dec, true).unwrap();
+        let app_s: Settings = serde_json::from_str(&st.setting("app").unwrap()).unwrap();
+        assert!(app_s.google_oauth_client_id.is_empty(), "无效的 Google Client ID 应被清理");
+        // 验证分账号代理导入与非法带账密地址自动降级
+        let (pm, pa): (String, String) = st.conn.query_row("SELECT proxy_mode, proxy_addr FROM accounts WHERE email='new@example.com'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((pm.as_str(), pa.as_str()), ("custom", "127.0.0.1:7890"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_secrets_roundtrip_and_invalid_proxy_addr_sanitized() {
+        let mut p = sample_payload();
+        p.accounts[1].proxy_mode = "custom".into();
+        p.accounts[1].proxy_addr = "user:pass@127.0.0.1:7890".into();
+        p.secrets.as_mut().unwrap().global_proxy_auth = Some(secret::encode_proxy_auth("gu", "gp", "127.0.0.1:7890"));
+        p.secrets.as_mut().unwrap().account_proxy_auths.insert("new@example.com".into(), secret::encode_proxy_auth("au", "ap", "127.0.0.1:8080"));
+        assert!(BackupSecrets { global_proxy_auth: Some(secret::encode_proxy_auth("u", "p", "127.0.0.1:7890")), ..Default::default() }.any());
+
+        let raw = seal(&p, "my-secret-pass", 10_000).unwrap();
+        let dec = open(&raw, "my-secret-pass").unwrap();
+        assert_eq!(secret::decode_proxy_auth_for(dec.secrets.as_ref().unwrap().global_proxy_auth.as_deref().unwrap(), "127.0.0.1:7890"), Some(("gu".into(), "gp".into())));
+        assert_eq!(secret::decode_proxy_auth_for(dec.secrets.as_ref().unwrap().global_proxy_auth.as_deref().unwrap(), "10.0.0.9:7890"), None);
+        assert_eq!(
+            secret::decode_proxy_auth_for(dec.secrets.as_ref().unwrap().account_proxy_auths.get("new@example.com").unwrap(), "127.0.0.1:8080"),
+            Some(("au".into(), "ap".into()))
+        );
+
+        let dir = std::env::temp_dir().join(format!("kjm-backup-proxy-{}", now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = crate::store::Store::open(&dir).unwrap();
+        apply_import(&mut st.conn, &dec, true).unwrap();
+        let (pm, pa): (String, String) = st.conn.query_row("SELECT proxy_mode, proxy_addr FROM accounts WHERE email='new@example.com'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((pm.as_str(), pa.as_str()), ("custom", ""), "带 @ 账密的非法代理地址必须清空地址但保留 custom 阻断，绝不静默回退直连");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_050_and_ios_v1_backup_interop() {
+        // 1) 模拟 iOS 0.5.0（kojoo-core）导出的精简 v1 JSON（不含桌面新增的 proxyMode / notifyMode / notifyDnd* 等字段）
+        let ios_json = r#"{
+            "v": 1,
+            "exportedAt": 1760000000,
+            "appVersion": "0.5.0",
+            "settings": {
+                "theme": "dark",
+                "notify": "important",
+                "notifyPreview": false,
+                "notifySound": true,
+                "language": "zh"
+            },
+            "accounts": [{
+                "email": "ios-user@example.com",
+                "username": "ios-user@example.com",
+                "imapHost": "imap.example.com",
+                "imapPort": 993,
+                "smtpHost": "smtp.example.com",
+                "smtpPort": 465
+            }],
+            "rules": [],
+            "invoiceProjects": []
+        }"#;
+        let payload: BackupPayload = serde_json::from_str(ios_json).unwrap();
+        let raw = seal(&payload, "interop-pass", 10_000).unwrap();
+        let dec = open(&raw, "interop-pass").unwrap();
+        assert_eq!(dec.app_version, "0.5.0");
+        assert_eq!(dec.accounts[0].proxy_mode, "global");
+        assert_eq!(dec.accounts[0].notify_mode, "inherit");
+
+        let dir = std::env::temp_dir().join(format!("kjm-backup-ios-interop-{}", now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = crate::store::Store::open(&dir).unwrap();
+        apply_import(&mut st.conn, &dec, true).unwrap();
+        let nm: String = st.conn.query_row("SELECT notify_mode FROM accounts WHERE email='ios-user@example.com'", [], |r| r.get(0)).unwrap();
+        assert_eq!(nm, "inherit");
+        let app_s: Settings = serde_json::from_str(&st.setting("app").unwrap()).unwrap();
+        assert_eq!(app_s.notify, "important");
+        assert_eq!(app_s.notify_preview_mode, "sender");
+
+        // 2) 桌面 0.5.0 导出外层信封必须保持 magic="KJM-BACKUP", v=1 且含完整通知/代理字段，同时不含设备本地 notify_device
+        let mut desktop_p = sample_payload();
+        desktop_p.app_version = "0.5.0".into();
+        desktop_p.accounts[0].notify_mode = "none".into();
+        let raw2 = seal(&desktop_p, "interop-pass", 10_000).unwrap();
+        let env: Envelope = serde_json::from_slice(&raw2).unwrap();
+        assert_eq!(env.magic, "KJM-BACKUP");
+        assert_eq!(env.v, 1);
+        let dec2 = open(&raw2, "interop-pass").unwrap();
+        assert_eq!(dec2.accounts[0].notify_mode, "none");
+        let json2 = serde_json::to_string(&dec2).unwrap();
+        assert!(!json2.contains("notify_device") && !json2.contains("portableRegistered"));
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_payload_strips_legacy_credentials_in_proxy_addrs() {
+        let dir = std::env::temp_dir().join(format!("kjm-backup-strip-proxy-{}", now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::Store::open(&dir).unwrap();
+        let t = now();
+        st.conn
+            .execute(
+                "INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,proxy_mode,proxy_addr,created)
+                 VALUES(1,'a@ex.com','a','h',993,'h',465,'custom','alice:topsecret@127.0.0.1:7890',?)",
+                [t],
+            )
+            .unwrap();
+        st.conn
+            .execute(
+                "INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,proxy_mode,proxy_addr,created)
+                 VALUES(2,'b@ex.com','b','h',993,'h',465,'global','bob:leaked@10.0.0.2:8080',?)",
+                [t],
+            )
+            .unwrap();
+        let mut s = Settings::default();
+        s.proxy_mode = "custom".into();
+        s.proxy_addr = "root:globalpw@127.0.0.1:1080".into();
+
+        let (payload, _) = collect_payload(&st.conn, s).unwrap();
+        let dumped = serde_json::to_string(&payload).unwrap();
+        assert!(!dumped.contains("topsecret") && !dumped.contains("leaked") && !dumped.contains("globalpw"));
+        assert_eq!(payload.settings.as_ref().unwrap().proxy_addr, "");
+        assert_eq!(payload.accounts[0].proxy_addr, "");
+        assert_eq!(payload.accounts[1].proxy_addr, "");
 
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);

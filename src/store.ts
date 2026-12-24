@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { ask } from './lib/ask'
-import { api, errText, type Account, type AskOut, type CatCount, type Counts, type Folder, type MsgFull, type MsgLite, type Settings, type Status, type DraftIn } from './lib/api'
+import { api, errText, type Account, type AskOut, type CatCount, type Counts, type Folder, type MsgFull, type MsgLite, type NotificationPatch, type Settings, type Status, type DraftIn } from './lib/api'
 import { EN, L, syncLang } from './lib/i18n'
 
 /** 点了发送、还在可撤销倒计时里的邮件数：这时不能重新加载界面（换语言） */
@@ -62,6 +62,11 @@ type S = {
   dataDir: string
   /** 这个版本能用的一键登录 */
   oauth: string[]
+  /** 用户自备的 Google OAuth 客户端 ID 是否已保存对应的客户端密钥 */
+  googleOauthHasSecret: boolean
+  /** 全局自定义代理已保存的用户名与是否有密码（密码永不传给前端） */
+  proxyUser: string
+  proxyHasPass: boolean
   page: Page
   settingsTab: string
   view: View
@@ -143,7 +148,8 @@ type S = {
   updateProgress: (p: { version?: string; notes?: string; done?: number; total?: number | null; installing?: boolean }) => void
   toast: (text: string, opt?: Partial<Toast>) => number
   drop: (id: number) => void
-  saveSettings: (p: Partial<Settings>) => Promise<void>
+  saveSettings: (p: Partial<Settings>) => Promise<boolean>
+  saveNotificationSettings: (p: NotificationPatch) => Promise<boolean>
 }
 
 /** 点了「以后再说」的版本和时间：同一个版本 3 天内不再自己弹出来（「检查更新」不受这个限制） */
@@ -237,6 +243,9 @@ export const useApp = create<S>((set, get) => ({
   portable: false,
   dataDir: '',
   oauth: [],
+  googleOauthHasSecret: false,
+  proxyUser: '',
+  proxyHasPass: false,
   page: 'mail',
   settingsTab: 'general',
   view: { kind: 'all' },
@@ -274,7 +283,7 @@ export const useApp = create<S>((set, get) => ({
     if (!opts?.skipLangReload && syncLang(b.lang)) return true
     const status: Record<number, Status> = {}
     for (const s of b.status) status[s.accountId] = s
-    set({ accounts: b.accounts, folders: b.folders, settings: b.settings, status, counts: b.counts, aiConfigured: b.aiConfigured, aiUsedToday: b.aiUsedToday, version: b.version, portable: b.portable, dataDir: b.dataDir, exePath: b.exePath ?? '', oauth: b.oauth, ready: true })
+    set({ accounts: b.accounts, folders: b.folders, settings: b.settings, status, counts: b.counts, aiConfigured: b.aiConfigured, aiUsedToday: b.aiUsedToday, version: b.version, portable: b.portable, dataDir: b.dataDir, exePath: b.exePath ?? '', oauth: b.oauth, googleOauthHasSecret: !!b.googleOauthHasSecret, proxyUser: b.proxyUser ?? '', proxyHasPass: !!b.proxyHasPass, ready: true })
     if (b.accounts.length) await get().loadList()
     return langChanged
   },
@@ -282,7 +291,7 @@ export const useApp = create<S>((set, get) => ({
   refreshMeta: async () => {
     try {
       const b = await api.bootstrap()
-      set({ accounts: b.accounts, folders: b.folders, counts: b.counts, aiConfigured: b.aiConfigured, aiUsedToday: b.aiUsedToday })
+      set({ accounts: b.accounts, folders: b.folders, counts: b.counts, aiConfigured: b.aiConfigured, aiUsedToday: b.aiUsedToday, googleOauthHasSecret: !!b.googleOauthHasSecret, proxyUser: b.proxyUser ?? '', proxyHasPass: !!b.proxyHasPass })
     } catch { /* 后台刷新失败不打扰 */ }
   },
 
@@ -698,11 +707,11 @@ export const useApp = create<S>((set, get) => ({
 
   saveSettings: async (p) => {
     const cur = get().settings
-    if (!cur) return
+    if (!cur) return false
     // 换语言要重新加载界面：写信窗口开着、刚点了发送还在可撤销的那几秒、或正在下载安装更新时不能重载
     if (p.language !== undefined && p.language !== cur.language && (get().compose || pendingSends.n > 0 || updateBusy(get().update))) {
       get().toast(L('先关闭写信窗口、等发送或更新完成，再切换语言', 'Close the compose window and wait for sending or updating to finish before switching language'), { kind: 'err' })
-      return
+      return false
     }
     const next = { ...cur, ...p }
     set({ settings: next })
@@ -714,15 +723,43 @@ export const useApp = create<S>((set, get) => ({
         set({ selected: null, open: null, checked: new Set(), ...NO_THREAD })
         get().loadList()
       }
+      // 代理或待办/待跟进规则变动：刷新代理认证状态与侧栏角标计数
+      if (
+        p.proxyMode !== undefined
+        || p.proxyAddr !== undefined
+        || p.aiTodoExpireDays !== undefined
+        || p.followupDays !== undefined
+        || p.followupSkipForward !== undefined
+        || p.followupIgnore !== undefined
+      ) {
+        get().refreshMeta()
+      }
       // 保存期间可能打开了写信窗口或点了发送：那就先不重新加载，下次启动生效
       if (p.language !== undefined) {
         const lang = await api.uiLang()
         if (get().compose || pendingSends.n > 0 || updateBusy(get().update)) get().toast(L('语言已保存，下次启动时生效', 'Language saved. It takes effect the next time Kojoo Mail starts'))
         else syncLang(lang)
       }
+      return true
     } catch (e) {
       set({ settings: cur })
       get().toast(errText(e), { kind: 'err' })
+      return false
+    }
+  },
+
+  saveNotificationSettings: async (p) => {
+    const cur = get().settings
+    if (!cur) return false
+    set({ settings: { ...cur, ...p } })
+    try {
+      const saved = await api.saveNotificationSettings(p)
+      set({ settings: saved })
+      return true
+    } catch (e) {
+      set({ settings: cur })
+      get().toast(errText(e), { kind: 'err' })
+      return false
     }
   },
 }))

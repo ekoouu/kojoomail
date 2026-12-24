@@ -11,6 +11,7 @@
   <a href="https://github.com/ekoouu/kojoomail/releases/latest"><b>Download</b></a> ·
   <a href="#features">Features</a> ·
   <a href="#privacy">Privacy</a> ·
+  <a href="#contributing">Community</a> ·
   <a href="#build-from-source">Build from source</a>
 </p>
 
@@ -28,7 +29,7 @@ You switch between a personal inbox, a work account, Gmail and Outlook all day. 
 
 It is a desktop app, and your mail stays on your own computer. The AI uses your own API key and never goes through our servers.
 
-> **Language:** the interface is available in English and Simplified Chinese. It follows your system language, and you can switch it in Settings → General. With the English interface, AI summaries, key facts, to-dos and the daily digest are written in English; suggested replies follow the language of the incoming email.
+> **Language:** the interface is available in English and Simplified Chinese. It follows your system language, and you can switch it in Settings → General & appearance. With the English interface, AI summaries, key facts, to-dos and the daily digest are written in English; suggested replies follow the language of the incoming email.
 
 ## Features
 
@@ -36,7 +37,7 @@ It is a desktop app, and your mail stays on your own computer. The AI uses your 
 
 Gmail, Outlook, iCloud, QQ Mail, NetEase 163/126, company mail and any account that supports IMAP. All accounts share one timeline, each with its own color. Replies go out from the address the email was sent to, so you never answer from the wrong account.
 
-Outlook supports **one-click sign-in** (authorize in the browser; no password to type). Gmail signs in with a **16-character app password** (enable Google 2-Step Verification and generate one at [apppasswords](https://myaccount.google.com/apppasswords)—no 100-user unverified OAuth cap; previously authorized Gmail accounts keep working seamlessly). The app follows your system proxy in real time for both mail servers and AI endpoints by default; if the system proxy is unreliable, you can enter your own proxy address or turn the proxy off in Settings → General → Proxy.
+Outlook supports **one-click sign-in** (authorize in the browser; no password to type). Gmail defaults to a **16-character app password** (enable Google 2-Step Verification and generate one at [apppasswords](https://myaccount.google.com/apppasswords)—no 100-user unverified OAuth cap). If your work/school admin disables app passwords or you use Advanced Protection, you can also enter or import your own free Google Cloud Desktop Client ID directly in the Gmail sign-in sheet (see [setup guide](docs/oauth-setup.md)); previously authorized Gmail accounts keep working seamlessly. The app follows your system proxy in real time for both mail servers and AI endpoints by default; under Settings → Privacy & network you can switch to direct or a custom HTTP proxy (with optional credentials in your OS credential store), and individual mailboxes can override the proxy under Settings → Accounts.
 
 ### AI notes: know what an email wants before you open it
 
@@ -72,17 +73,18 @@ What to reply to, what to pay and what to follow up on today, plus a short AI-wr
 
 <img alt="To-dos" src="docs/images/feature-todo-en.jpg">
 
-To-dos the AI pulls out of your emails sit next to the ones you add yourself, grouped into today, this week and later. One click takes you back to the email they came from.
+To-dos the AI pulls out of your emails sit next to the ones you add yourself (ads, notifications and newsletters are automatically skipped), with **By time / By email** grouping, two-level **parent & subtask** checklists, and automatic expiry for undated AI to-dos. One click takes you back to the email they came from.
 
 ### And also
 
 | | |
 |---|---|
 | **Important** | Emails you starred, plus the ones the AI thinks need attention soon |
-| **Follow up** | Emails you sent more than 3 days ago that haven't had a reply |
+| **Desktop notifications** | 4-tier scope (All / Regular skipping ads / Important only / Off), per-account overrides, 3-tier privacy preview, overnight quiet hours, foreground mute, cross-platform sound and live diagnostics; Windows installer/Scoop auto-registers native Toast, portable uses a zero-registry corner popup by default |
+| **Follow up** | Sent emails with no reply after 1–30 days (default 3), with options to skip forwards, ignore domains/addresses, or schedule per-email reminders |
 | **Invoice ledger** | Invoices attached to your emails in one table: duplicates counted once, filter by buyer or month, export an archive plus a summary sheet; "projects" (conditions on buyer, date range, mailboxes) collect matching invoices automatically and export as a whole |
 | **Snooze** | Put an email away and have it come back at the time you choose |
-| **Conversation view** | Emails from the same thread collapse into one row; open it to read the whole thread in order. Reply, archive and delete still act on a single email (off by default; turn it on in Settings → General) |
+| **Conversation view** | Emails from the same thread collapse into one row; open it to read the whole thread in order. Reply, archive and delete still act on a single email (off by default; turn it on in Settings → General & appearance) |
 | **Mail rules** | When new mail arrives in the inbox, move it to a folder, archive it, move it to spam, or mark it read or important, based on sender, recipient, subject or attachments. Rules run on your computer; they never delete mail or send anything |
 | **Bulk actions & folders** | Shift-select or select the whole list (up to 5,000 messages) to archive, mark read/unread, move or delete in bulk; create, nest, rename and delete folders right from the sidebar |
 | **Verification codes** | The notification shows the code directly, and you can copy it with one click when you open the email. Detected locally, never sent to AI |
@@ -139,11 +141,14 @@ Get the latest version from **[Releases](https://github.com/ekoouu/kojoomail/rel
 | Windows 10/11 (64-bit) | `KojooMail_<version>_x64-setup.exe` |
 | Windows portable (no install, just extract) | `KojooMail_<version>_x64-portable.zip` |
 | macOS 11 or later (Apple silicon and Intel) | `KojooMail_<version>_universal.dmg` |
-| Linux (x86_64 AppImage, Preview) | `KojooMail_<version>_amd64.AppImage` |
-| Linux Debian / Ubuntu (x86_64, Preview) | `KojooMail_<version>_amd64.deb` |
-| Linux Fedora / RHEL / openSUSE (x86_64, Preview) | `KojooMail_<version>_x86_64.rpm` |
+| Linux (x86_64 AppImage) | `KojooMail_<version>_amd64.AppImage` |
+| Linux Debian / Ubuntu (x86_64) | `KojooMail_<version>_amd64.deb` |
+| Linux Fedora / RHEL / openSUSE (x86_64) | `KojooMail_<version>_x86_64.rpm` |
+| iOS 26+ (iPhone · TestFlight public beta) | [Join TestFlight Public Beta](https://testflight.apple.com/join/48zkjcHJ) |
 
-On Windows and macOS, the app tells you when a new version is available, and one click updates it.
+Windows, macOS, and Linux builds all support signed in-app auto-updates when a new version is released.
+
+> **About the iOS beta**: Like desktop, the iOS companion connects directly to your mail servers with no cloud backend and shares encrypted `.kjm-backup` import/export with desktop. Because there is no cloud push relay, mobile syncs when opened rather than via background cloud push notifications. The iOS app source is currently kept private.
 
 On Windows you can also install with [Scoop](https://scoop.sh) (it installs the portable build):
 
@@ -154,7 +159,7 @@ scoop install kojoomail
 
 The portable build keeps mail and settings in a `data` folder next to the app and writes nothing to system folders. To update, extract a newer zip over it (with Scoop: `scoop update kojoomail`). Mail passwords and AI keys still live in this computer's Credential Manager, not in the folder, so they need to be entered again after copying it to another PC.
 
-> Linux builds are an initial preview (built on Ubuntu 22.04 / glibc 2.35 for broad distro compatibility). Auto-update and one-click Gmail/Outlook OAuth aren't bundled yet—please sign in with a password or app password and share feedback in [#1](https://github.com/ekoouu/kojoomail/issues/1).
+> Linux builds target Ubuntu 22.04 / glibc 2.35 for broad distro compatibility (Arch Linux users can also install `kojoomail-bin` from the AUR). Share feedback in [#1](https://github.com/ekoouu/kojoomail/issues/1).
 > The macOS build isn't signed with an Apple Developer ID yet. The first time you open it, go to System Settings → Privacy & Security and click "Open Anyway".
 > The Windows build isn't code-signed yet. If "Windows protected your PC" appears during installation, click "More info → Run anyway".
 
@@ -185,7 +190,9 @@ bash scripts/build-linux.sh        # Linux (AppImage / DEB / RPM)
 
 ## Contributing
 
-Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting.
+If Kojoo Mail helps you with daily email, a **★ Star** on GitHub goes a long way in helping others discover the project.
+
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting. Chinese users are also welcome to join our QQ community group (`1135805857`, QR code in [README.md](README.md#交流与参与)).
 
 See the [roadmap](https://github.com/ekoouu/kojoomail/issues/6) for what's planned and in progress, and [Releases](https://github.com/ekoouu/kojoomail/releases) for what changed in each version.
 

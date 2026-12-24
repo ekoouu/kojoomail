@@ -17,26 +17,111 @@ fn e<E: std::fmt::Display>(x: E) -> String {
     x.to_string()
 }
 
-/// 发出去满几天还没回算「待跟进」；太久的不再提醒
-pub const FOLLOW_MIN_DAYS: i64 = 3;
+/// 自动待跟进回看上限（天）
 pub const FOLLOW_MAX_DAYS: i64 = 30;
 
+/// 带参数的 SQL WHERE 片段（避免用户输入直接拼进 SQL）
+pub struct SqlWhere {
+    pub sql: String,
+    pub params: Vec<rusqlite::types::Value>,
+}
+
+/// 仍有效的待办过滤条件（LINUX DO #78）：
+/// 仅对未经用户编辑（edited = 0）、AI 自动提取、且无截止日期（due IS NULL）的待办按天自动过期；
+/// 手动待办、用户编辑过的待办和有截止日期的永远不过期。
+pub fn todo_active_cond(alias: &str, expire_days: i64, now_ts: i64) -> String {
+    let p = if alias.is_empty() { String::new() } else { format!("{alias}.") };
+    if expire_days <= 0 {
+        "1 = 1".into()
+    } else {
+        let cutoff = now_ts.saturating_sub(expire_days.saturating_mul(86400));
+        format!("NOT ({p}source = 'ai' AND {p}edited = 0 AND {p}due IS NULL AND {p}created < {cutoff})")
+    }
+}
+
+/// 某封已发送邮件（m）是否已有对方回复（供待跟进列表和读信页共用同一口径；两条分支均严格限定同一账号）
+pub fn followup_replied_sql() -> &'static str {
+    "(EXISTS (SELECT 1 FROM messages r WHERE r.account_id = m.account_id AND r.in_reply_to = m.msgid AND r.in_reply_to != '' AND r.id != m.id)
+      OR EXISTS (SELECT 1 FROM json_each(m.to_json) j WHERE EXISTS (SELECT 1 FROM messages r INDEXED BY idx_msg_acc_from
+           WHERE r.account_id = m.account_id AND lower(r.from_addr) = lower(json_extract(j.value, '$.email')) AND r.date > m.date)))"
+}
+
+/// 叶子待办过滤条件（GitHub #31）：排除本身挂着未删子任务的父容器行，避免计数重复
+pub fn todo_leaf_cond(alias: &str) -> String {
+    let tbl = if alias.is_empty() { "todos" } else { alias };
+    format!("NOT EXISTS (SELECT 1 FROM todos _c WHERE _c.parent_id = {tbl}.id AND _c.done < 2)")
+}
+
 /// 待跟进的 WHERE 条件（m = 已发送的信，f = 它的文件夹）。
+/// 支持自定义提醒天数、自动排除转发邮件（Fw:/Fwd:/转发:）、按邮箱/域名忽略，以及单封自定义跟进时间（followup_at）。
 /// 算「回了」：之后有信直接回复它（In-Reply-To），或者收件人后来给这个账号发过信。
 /// 两个判断都走索引（idx_msg_irt、idx_msg_acc_from），计数每次刷新都要算，不能扫全表
-pub fn followup_where(t: i64) -> String {
-    format!(
+pub fn followup_where(t: i64, s: &settings::Settings) -> SqlWhere {
+    let days = s.followup_days.clamp(1, 30);
+    let max_days = if days <= 15 { FOLLOW_MAX_DAYS } else { days + 30 };
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+
+    // 分支 A：用户手动设过这封信的跟进时间（优先级最高，覆盖转发/忽略/默认天数规则）
+    let custom_branch = "(m.followup_at IS NOT NULL AND m.followup_at <= ? AND m.followup_at >= ?)";
+    params.push(t.into());
+    params.push(t.saturating_sub(90 * 86400).into());
+
+    // 分支 B：按全局自动规则匹配
+    let mut auto_conds: Vec<String> = vec![
+        "m.followup_at IS NULL".into(),
+        "m.date BETWEEN ? AND ?".into(),
+        "lower(json_extract(m.to_json, '$[0].email')) NOT IN (SELECT lower(email) FROM accounts)".into(),
+        "lower(json_extract(m.to_json, '$[0].email')) NOT GLOB '*no*reply*'".into(),
+    ];
+    params.push(t.saturating_sub(max_days * 86400).into());
+    params.push(t.saturating_sub(days * 86400).into());
+
+    if s.followup_skip_forward {
+        let subj = "ltrim(lower(m.subject), ' ' || char(9) || char(10) || char(13) || '　')";
+        auto_conds.push(format!(
+            "({subj} NOT LIKE 'fw:%' AND {subj} NOT LIKE 'fwd:%' AND {subj} NOT LIKE 'fw：%' AND {subj} NOT LIKE 'fwd：%' AND {subj} NOT LIKE '转发:%' AND {subj} NOT LIKE '转发：%' AND {subj} NOT LIKE '[fwd:%')"
+        ));
+    }
+
+    let ignore = settings::clean_followup_ignore(&s.followup_ignore);
+    if !ignore.is_empty() {
+        let em = "lower(trim(IFNULL(json_extract(j.value, '$.email'), '')))";
+        let dom_expr = format!("substr({em}, instr({em}, '@') + 1)");
+        let mut rule_conds: Vec<String> = Vec::new();
+        for pat in ignore {
+            if let Some(dom) = pat.strip_prefix('@') {
+                if !dom.is_empty() {
+                    rule_conds.push(format!("(instr({em}, '@') > 0 AND ({dom_expr} = ? OR {dom_expr} LIKE ? ESCAPE '\\'))"));
+                    params.push(dom.to_string().into());
+                    params.push(format!("%.{}", crate::commands::escape_like(dom)).into());
+                }
+            } else if pat.contains('@') {
+                rule_conds.push(format!("{em} = ?"));
+                params.push(pat.into());
+            } else {
+                rule_conds.push(format!("(instr({em}, '@') > 0 AND ({dom_expr} = ? OR {dom_expr} LIKE ? ESCAPE '\\'))"));
+                params.push(pat.clone().into());
+                params.push(format!("%.{}", crate::commands::escape_like(&pat)).into());
+            }
+        }
+        if !rule_conds.is_empty() {
+            // 至少有一个有效收件人不在忽略名单里，才保留跟进提醒
+            auto_conds.push(format!(
+                "EXISTS (SELECT 1 FROM json_each(m.to_json) j WHERE {em} != '' AND NOT ({}))",
+                rule_conds.join(" OR ")
+            ));
+        }
+    }
+
+    let replied = followup_replied_sql();
+    let sql = format!(
         "f.role = 'sent' AND m.followup_off = 0 AND m.msgid != '' AND m.uid > 0 AND m.moving = 0
-         AND m.date BETWEEN {from} AND {to}
          AND json_extract(m.to_json, '$[0].email') IS NOT NULL
-         AND lower(json_extract(m.to_json, '$[0].email')) NOT IN (SELECT lower(email) FROM accounts)
-         AND lower(json_extract(m.to_json, '$[0].email')) NOT GLOB '*no*reply*'
-         AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.in_reply_to = m.msgid AND r.in_reply_to != '' AND r.id != m.id)
-         AND NOT EXISTS (SELECT 1 FROM json_each(m.to_json) j WHERE EXISTS (SELECT 1 FROM messages r INDEXED BY idx_msg_acc_from
-               WHERE r.account_id = m.account_id AND lower(r.from_addr) = lower(json_extract(j.value, '$.email')) AND r.date > m.date))",
-        from = t - FOLLOW_MAX_DAYS * 86400,
-        to = t - FOLLOW_MIN_DAYS * 86400
-    )
+         AND ({custom_branch} OR ({auto}))
+         AND NOT {replied}",
+        auto = auto_conds.join(" AND ")
+    );
+    SqlWhere { sql, params }
 }
 
 fn local_day(t: i64) -> String {
@@ -108,14 +193,14 @@ const ITEM_COLS: &str = "m.id, m.account_id,
     CASE WHEN f.role = 'sent' THEN IFNULL(json_extract(m.to_json, '$[0].name'), '') || char(1) || IFNULL(json_extract(m.to_json, '$[0].email'), '') ELSE m.from_name || char(1) || m.from_addr END,
     m.subject, IFNULL(ai.summary, ''), m.date, m.seen, (IFNULL(ai.priority, '') = 'high' OR m.flagged = 1), a.ai_allowed";
 
-fn items(st: &crate::store::Store, wh: &str, order: &str, limit: i64) -> Res<Vec<DigestItem>> {
+fn items(st: &crate::store::Store, wh: &str, args: &[rusqlite::types::Value], order: &str, limit: i64) -> Res<Vec<DigestItem>> {
     let sql = format!(
         "SELECT {ITEM_COLS} FROM messages m JOIN folders f ON f.id = m.folder_id JOIN accounts a ON a.id = m.account_id LEFT JOIN ai ON ai.msg_id = m.id
          WHERE m.moving = 0 AND {wh} ORDER BY {order} LIMIT {limit}"
     );
     let mut q = st.conn.prepare(&sql).map_err(e)?;
     let v = q
-        .query_map([], |r| {
+        .query_map(params_from_iter(args.iter()), |r| {
             let w: String = r.get(2)?;
             let (n, a) = w.split_once('\u{1}').unwrap_or((&w, ""));
             Ok(DigestItem {
@@ -138,6 +223,7 @@ fn items(st: &crate::store::Store, wh: &str, order: &str, limit: i64) -> Res<Vec
 
 fn build_digest(ctx: &Ctx) -> Res<Digest> {
     let t = now();
+    let s = settings::load(ctx);
     let st = ctx.store.lock().unwrap();
     let later = format!("(m.later_until IS NULL OR m.later_until <= {t})");
     let reply = items(
@@ -148,26 +234,37 @@ fn build_digest(ctx: &Ctx) -> Res<Digest> {
              AND (ai.category IN ('询盘', '待办', '个人') OR ai.priority = 'high' OR m.flagged = 1)",
             t - 3 * 86400
         ),
+        &[],
         "(IFNULL(ai.priority, '') = 'high' OR m.flagged = 1) DESC, m.date DESC",
         8,
     )?;
     let bills = items(
         &st,
         &format!("f.role NOT IN ('trash', 'junk', 'sent', 'drafts') AND (ai.category = '账单' OR f.name LIKE '%发票%' OR f.name LIKE '%invoice%') AND m.date > {}", t - 7 * 86400),
+        &[],
         "m.date DESC",
         6,
     )?;
-    let fw = followup_where(t);
-    let followups = items(&st, &fw, "m.date ASC", 5)?;
-    let followup_total: i64 = st.conn.query_row(&format!("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE {fw}"), [], |r| r.get(0)).map_err(e)?;
+    let fw = followup_where(t, &s);
+    let followups = items(&st, &fw.sql, &fw.params, "m.date ASC", 5)?;
+    let followup_total: i64 = st
+        .conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id WHERE {}", fw.sql),
+            params_from_iter(fw.params.iter()),
+            |r| r.get(0),
+        )
+        .map_err(e)?;
+    let todo_active = todo_active_cond("t", s.ai_todo_expire_days, t);
+    let todo_leaf = todo_leaf_cond("t");
     let todos: Vec<DigestTodo> = {
         let mut q = st
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT t.id, t.msg_id, t.text, t.due, IFNULL(a.ai_allowed, 1) FROM todos t LEFT JOIN accounts a ON a.id = t.account_id
-                 WHERE t.done = 0 AND ((t.due IS NOT NULL AND t.due <= ?1) OR t.created > ?2)
-                 ORDER BY t.due IS NULL, t.due, t.created DESC LIMIT 8",
-            )
+                 WHERE t.done = 0 AND {todo_active} AND {todo_leaf} AND ((t.due IS NOT NULL AND t.due <= ?1) OR t.created > ?2)
+                 ORDER BY t.due IS NULL, t.due, t.created DESC LIMIT 8"
+            ))
             .map_err(e)?;
         let v = q
             .query_map(params![end_of_tomorrow(), t - 86400], |r| Ok(DigestTodo { id: r.get(0)?, msg_id: r.get(1)?, text: r.get(2)?, due: r.get(3)?, ai_ok: r.get(4)? }))
@@ -276,7 +373,7 @@ pub async fn digest_overview(ctx: State<'_, Arc<Ctx>>, force: bool) -> Res<Overv
         let due = x.due.map(|t| format!("（{} 截止）", local_day(t))).unwrap_or_default();
         u += &if x.ai_ok { format!("- {}{}\n", text::sanitize_for_llm(&x.text), due) } else { format!("- （一件来自不用 AI 的邮箱的待办）{due}\n") };
     }
-    u += &format!("\n发出 {} 天以上对方还没回的 {} 封：\n", FOLLOW_MIN_DAYS, d.followup_total);
+    u += &format!("\n发出超过 {} 天或已到设定跟进时间、对方还没回的 {} 封：\n", s.followup_days.clamp(1, 30), d.followup_total);
     for x in &d.followups {
         u += &line(x);
         u.push('\n');
@@ -498,10 +595,64 @@ pub async fn ai_ask(ctx: State<'_, Arc<Ctx>>, question: String) -> Res<AskOut> {
 
 // ---------------- 待跟进 ----------------
 
-/// 「不用跟进」/ 恢复提醒
+/// 校验单封邮件是否满足进入「待跟进」列表的硬条件（已发送、已同步、有收件人且尚未收到回复）
+pub(crate) fn check_followup_eligible(conn: &rusqlite::Connection, id: i64) -> Res<()> {
+    let replied = followup_replied_sql();
+    let row: Option<(String, String, i64, i64, bool, bool)> = conn
+        .query_row(
+            &format!(
+                "SELECT f.role, m.msgid, m.uid, m.moving,
+                        (json_extract(m.to_json, '$[0].email') IS NOT NULL AND trim(IFNULL(json_extract(m.to_json, '$[0].email'), '')) != ''),
+                        {replied}
+                 FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?"
+            ),
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()
+        .map_err(e)?;
+    let Some((role, msgid, uid, moving, has_to, is_replied)) = row else {
+        return Err(crate::i18n::t("找不到这封邮件", "Email not found").into());
+    };
+    if role != "sent" {
+        return Err(crate::i18n::t("只有「已发送」里的邮件可以设跟进提醒", "Only sent emails can have a follow-up reminder").into());
+    }
+    if moving != 0 || uid <= 0 || msgid.trim().is_empty() {
+        return Err(crate::i18n::t("这封邮件尚未同步完成或缺少邮件标识，暂时无法设跟进提醒", "This email isn't fully synced or has no Message-ID, so follow-up reminders aren't available").into());
+    }
+    if !has_to {
+        return Err(crate::i18n::t("这封邮件没有收件人地址，无法设跟进提醒", "This email has no recipient address for follow-up").into());
+    }
+    if is_replied {
+        return Err(crate::i18n::t("对方已经回复这封邮件，无需再设跟进提醒", "This email already has a reply, so no follow-up reminder is needed").into());
+    }
+    Ok(())
+}
+
+/// 「不用跟进」/ 恢复提醒 / 设单封自定义跟进时间（GitHub #30）
 #[tauri::command]
-pub async fn followup_set(ctx: State<'_, Arc<Ctx>>, id: i64, off: bool) -> Res<()> {
-    ctx.store.lock().unwrap().conn.execute("UPDATE messages SET followup_off = ? WHERE id = ?", params![off, id]).map_err(e)?;
+pub async fn followup_set(
+    ctx: State<'_, Arc<Ctx>>,
+    id: i64,
+    off: Option<bool>,
+    at: Option<i64>,
+    clear_at: Option<bool>,
+) -> Res<()> {
+    {
+        let st = ctx.store.lock().unwrap();
+        if at.is_some() || off == Some(false) {
+            check_followup_eligible(&st.conn, id)?;
+        }
+        if let Some(ts) = at {
+            st.conn.execute("UPDATE messages SET followup_at = ?, followup_off = 0 WHERE id = ?", params![ts, id]).map_err(e)?;
+        } else if clear_at == Some(true) {
+            st.conn.execute("UPDATE messages SET followup_at = NULL WHERE id = ?", [id]).map_err(e)?;
+        }
+        if let Some(b) = off {
+            // 关闭跟进提醒时保留原 followup_at，方便用户点击「撤销」后原样恢复自定义提醒时间
+            st.conn.execute("UPDATE messages SET followup_off = ? WHERE id = ?", params![b, id]).map_err(e)?;
+        }
+    }
     crate::commands::notify_changed(&ctx);
     Ok(())
 }
@@ -539,4 +690,208 @@ pub async fn ai_followup(ctx: State<'_, Arc<Ctx>>, id: i64) -> Res<String> {
     );
     let s = settings::load(&ctx);
     ai::guarded(Some(id), None, ai::chat_text(&ctx, ai::Tier::Fine, &ai::with_custom(FOLLOWUP_SYSTEM, &s.ai_custom), &user, 800)).await.map_err(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store(tag: &str) -> (std::path::PathBuf, crate::store::Store) {
+        let dir = std::env::temp_dir().join(format!("kjm-assist-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::Store::open(&dir).unwrap();
+        (dir, st)
+    }
+
+    #[test]
+    fn followup_rules_days_forward_ignore_and_custom_at() {
+        let (dir, st) = test_store("followup");
+        let c = &st.conn;
+        let t = 1_750_000_000i64;
+        c.execute(
+            "INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(1,'me@my.com','me','h',993,'h',465,?)",
+            [t],
+        )
+        .unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(1,1,'Sent','Sent','sent')", []).unwrap();
+        let ins = |id: i64, subj: &str, to_json: &str, days_ago: i64, followup_at: Option<i64>, off: i64| {
+            c.execute(
+                "INSERT INTO messages(id,account_id,folder_id,uid,msgid,subject,to_json,date,followup_at,followup_off)
+                 VALUES(?1,1,1,?1,?2,?3,?4,?5,?6,?7)",
+                params![id, format!("<m{id}@my.com>"), subj, to_json, t - days_ago * 86400, followup_at, off],
+            )
+            .unwrap();
+        };
+        // #1: 普通 5 天前发给客户
+        ins(1, "报价单", r#"[{"name":"A","email":"client@buyer.com"}]"#, 5, None, 0);
+        // #2: 2 天前发给客户（默认 3 天不到期）
+        ins(2, "新品资料", r#"[{"name":"B","email":"lead@buyer.com"}]"#, 2, None, 0);
+        // #3: 转发邮件（Fw: / 转发：），5 天前
+        ins(3, "  Fwd: 内部合同", r#"[{"name":"C","email":"c@buyer.com"}]"#, 5, None, 0);
+        ins(4, "转发：请查阅", r#"[{"name":"D","email":"d@buyer.com"}]"#, 5, None, 0);
+        // #5: 发给内部同事（@corp.com）和子域名（mail.corp.com）
+        ins(5, "周报", r#"[{"name":"E","email":"alice@corp.com"}]"#, 5, None, 0);
+        ins(6, "通知", r#"[{"name":"F","email":"bob@mail.corp.com"}]"#, 5, None, 0);
+        // #7: 近似域名 badcorp.com 不应被 @corp.com 误伤
+        ins(7, "外部合作", r#"[{"name":"G","email":"g@badcorp.com"}]"#, 5, None, 0);
+        // #8: 混合收件人（内部 + 外部客户），只要有一个外部就不该被忽略
+        ins(8, "项目同步", r#"[{"name":"E","email":"alice@corp.com"},{"name":"Ext","email":"ext@partner.org"}]"#, 5, None, 0);
+        // #9: 1 天前转发给忽略域名，但用户显式设了自定义跟进时间且已到点 -> 必须命中
+        ins(9, "Fwd: 特别跟进", r#"[{"name":"E","email":"alice@corp.com"}]"#, 1, Some(t - 60), 0);
+        // #10: 自定义跟进时间在未来 -> 暂不命中
+        ins(10, "未来跟进", r#"[{"name":"H","email":"h@buyer.com"}]"#, 5, Some(t + 3600), 0);
+        // #11: 自定义跟进时间已到点，但用户关了 followup_off=1 -> 不命中
+        ins(11, "已关闭", r#"[{"name":"I","email":"i@buyer.com"}]"#, 5, Some(t - 60), 1);
+
+        let run = |s: &settings::Settings| -> Vec<i64> {
+            let fw = followup_where(t, s);
+            let mut q = c.prepare(&format!("SELECT m.id FROM messages m JOIN folders f ON f.id=m.folder_id WHERE {} ORDER BY m.id", fw.sql)).unwrap();
+            q.query_map(params_from_iter(fw.params.iter()), |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+
+        // 默认设置（3 天，跳过转发，无忽略名单）
+        let mut s = settings::Settings::default();
+        assert_eq!(run(&s), vec![1, 5, 6, 7, 8, 9]);
+
+        // 改成 7 天未回：5 天前的不再命中，只有手动设了 followup_at 的 #9 命中
+        s.followup_days = 7;
+        assert_eq!(run(&s), vec![9]);
+
+        // 改成 1 天且不跳过转发：#2 #3 #4 也进来
+        s.followup_days = 1;
+        s.followup_skip_forward = false;
+        assert_eq!(run(&s), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        // 配置忽略规则（@corp.com + 精确邮箱 client@buyer.com）：排除 #1 #5 #6，保留 #7(badcorp) #8(含外部) #9(显式 followup_at)
+        s.followup_days = 3;
+        s.followup_skip_forward = true;
+        s.followup_ignore = vec!["@corp.com".into(), "CLIENT@buyer.com".into()];
+        assert_eq!(run(&s), vec![7, 8, 9]);
+
+        // 设成 30 天上限时仍保留 30 天回看窗口，不会缩成 0 秒
+        s.followup_days = 30;
+        s.followup_ignore.clear();
+        ins(12, "老邮件", r#"[{"name":"Z","email":"z@buyer.com"}]"#, 35, None, 0);
+        assert_eq!(run(&s), vec![9, 12]);
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn todo_active_hides_old_undated_ai_only() {
+        let (dir, st) = test_store("todo_expire");
+        let c = &st.conn;
+        let t = 1_750_000_000i64;
+        // #1: 20 天前无截止日 AI 待办 -> 14 天规则下过期
+        c.execute("INSERT INTO todos(id,text,source,due,created,done) VALUES(1,'旧AI无期','ai',NULL,?,0)", [t - 20 * 86400]).unwrap();
+        // #2: 20 天前有截止日 AI 待办 -> 不过期
+        c.execute("INSERT INTO todos(id,text,source,due,created,done) VALUES(2,'旧AI有期','ai',?, ?,0)", params![t + 86400, t - 20 * 86400]).unwrap();
+        // #3: 20 天前手动无截止日待办 -> 不过期
+        c.execute("INSERT INTO todos(id,text,source,due,created,done) VALUES(3,'手动无期','manual',NULL,?,0)", [t - 20 * 86400]).unwrap();
+        // #4: 5 天前无截止日 AI 待办 -> 未过期
+        c.execute("INSERT INTO todos(id,text,source,due,created,done) VALUES(4,'新AI无期','ai',NULL,?,0)", [t - 5 * 86400]).unwrap();
+
+        let query = |days: i64| -> Vec<i64> {
+            let cond = todo_active_cond("", days, t);
+            let mut q = c.prepare(&format!("SELECT id FROM todos WHERE done=0 AND {cond} ORDER BY id")).unwrap();
+            q.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        assert_eq!(query(14), vec![2, 3, 4]);
+        assert_eq!(query(3), vec![2, 3]);
+        assert_eq!(query(0), vec![1, 2, 3, 4]);
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn followup_in_reply_to_is_isolated_per_account() {
+        let (dir, st) = test_store("followup_cross_acc");
+        let c = &st.conn;
+        let t = 1_750_000_000i64;
+        c.execute("INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(1,'a@ex.com','a','h',993,'h',465,?)", [t]).unwrap();
+        c.execute("INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(2,'b@ex.com','b','h',993,'h',465,?)", [t]).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(1,1,'Sent','Sent','sent')", []).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(2,1,'INBOX','INBOX','inbox')", []).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(3,2,'INBOX','INBOX','inbox')", []).unwrap();
+        // 账号 1 发出的一封待跟进邮件
+        c.execute(
+            "INSERT INTO messages(id,account_id,folder_id,uid,msgid,subject,to_json,date) VALUES(10,1,1,10,'<sent-1@ex.com>','方案确认','[{\"name\":\"C\",\"email\":\"c@other.com\"}]',?)",
+            [t - 5 * 86400],
+        )
+        .unwrap();
+        // 账号 2 收到一封伪造或跨账号的 In-Reply-To = <sent-1@ex.com>：绝不能把账号 1 的待跟进标为已回
+        c.execute(
+            "INSERT INTO messages(id,account_id,folder_id,uid,msgid,in_reply_to,from_addr,subject,date) VALUES(20,2,3,20,'<r-other@ex.com>','<sent-1@ex.com>','someone@else.com','Re: 方案确认',?)",
+            [t - 2 * 86400],
+        )
+        .unwrap();
+        let s = settings::Settings::default();
+        let fw = followup_where(t, &s);
+        let ids: Vec<i64> = c
+            .prepare(&format!("SELECT m.id FROM messages m JOIN folders f ON f.id=m.folder_id WHERE {}", fw.sql))
+            .unwrap()
+            .query_map(params_from_iter(fw.params.iter()), |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert_eq!(ids, vec![10], "账号 2 的 In-Reply-To 不得误判账号 1 已回复");
+
+        // 账号 1 自己收到同 In-Reply-To 回复后才退出待跟进
+        c.execute(
+            "INSERT INTO messages(id,account_id,folder_id,uid,msgid,in_reply_to,from_addr,subject,date) VALUES(21,1,2,21,'<r-acc1@ex.com>','<sent-1@ex.com>','helper@other.com','Re: 方案确认',?)",
+            [t - 1 * 86400],
+        )
+        .unwrap();
+        let ids2: Vec<i64> = c
+            .prepare(&format!("SELECT m.id FROM messages m JOIN folders f ON f.id=m.folder_id WHERE {}", fw.sql))
+            .unwrap()
+            .query_map(params_from_iter(fw.params.iter()), |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert!(ids2.is_empty());
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_followup_eligible_rejects_ineligible_and_replied_mails() {
+        let (dir, st) = test_store("followup_elig");
+        let c = &st.conn;
+        let t = 1_750_000_000i64;
+        c.execute("INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(1,'a@ex.com','a','h',993,'h',465,?)", [t]).unwrap();
+        c.execute("INSERT INTO accounts(id,email,username,imap_host,imap_port,smtp_host,smtp_port,created) VALUES(2,'b@ex.com','b','h',993,'h',465,?)", [t]).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(1,1,'Sent','Sent','sent')", []).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(2,1,'INBOX','INBOX','inbox')", []).unwrap();
+        c.execute("INSERT INTO folders(id,account_id,path,name,role) VALUES(3,2,'INBOX','INBOX','inbox')", []).unwrap();
+
+        // 非已发送邮件 -> 拒绝
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,msgid,to_json,date) VALUES(1,1,2,1,'<in1@ex.com>','[{\"email\":\"c@ex.com\"}]',?)", [t]).unwrap();
+        assert!(check_followup_eligible(c, 1).is_err());
+
+        // 缺少 msgid 或 uid=0 -> 拒绝
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,msgid,to_json,date) VALUES(2,1,1,2,'','[{\"email\":\"c@ex.com\"}]',?)", [t]).unwrap();
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,msgid,to_json,date) VALUES(3,1,1,0,'<u0@ex.com>','[{\"email\":\"c@ex.com\"}]',?)", [t]).unwrap();
+        assert!(check_followup_eligible(c, 2).is_err());
+        assert!(check_followup_eligible(c, 3).is_err());
+
+        // 无收件人 -> 拒绝
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,msgid,to_json,date) VALUES(4,1,1,4,'<noto@ex.com>','[]',?)", [t]).unwrap();
+        assert!(check_followup_eligible(c, 4).is_err());
+
+        // 合法已发送邮件，且仅有其他账号的同 In-Reply-To 回复 -> 允许
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,msgid,to_json,date) VALUES(5,1,1,5,'<ok@ex.com>','[{\"email\":\"c@other.com\"}]',?)", [t - 3600]).unwrap();
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,msgid,in_reply_to,date) VALUES(6,2,3,6,'<r2@ex.com>','<ok@ex.com>',?)", [t]).unwrap();
+        assert!(check_followup_eligible(c, 5).is_ok());
+
+        // 同账号收到回复 -> 拒绝
+        c.execute("INSERT INTO messages(id,account_id,folder_id,uid,msgid,in_reply_to,date) VALUES(7,1,2,7,'<r1@ex.com>','<ok@ex.com>',?)", [t]).unwrap();
+        assert!(check_followup_eligible(c, 5).is_err());
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

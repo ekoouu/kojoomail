@@ -1,6 +1,6 @@
 [package]
 name = "kojoomail"
-version = "0.4.0"
+version = "0.5.0"
 description = "Kojoo Mail - 多邮箱 + AI 的桌面邮件客户端"
 authors = ["Eko"]
 license = "AGPL-3.0-or-later"
@@ -60,9 +60,10 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
-# 和 tauri/wry 同版本，不额外编译：用来在缩到托盘时让 WebView2 降内存
+# 和 tauri/wry 同版本，不额外编译：用来在缩到托盘时让 WebView2 降内存、管理 Windows 原生通知与便携版弹窗
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Gdi"] }
+tauri-winrt-notification = "0.8"
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
 # 读系统代理设置（reqwest 跟随系统代理时已经编进来了）
 windows-registry = "0.6"

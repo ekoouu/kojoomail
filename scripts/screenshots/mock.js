@@ -11,11 +11,11 @@
   const ME = X('林知夏', 'Lin Xia')
 
   const accounts = [
-    { id: 1, email: 'lin@lumenhome.example', displayName: ME, label: X('外贸 · Gmail', 'Sales · Gmail'), color: '#D4441F', provider: 'gmail' },
-    { id: 2, email: 'zhixia@lumen.example', displayName: ME, label: X('公司邮箱', 'Work'), color: '#1B4A80', provider: 'imap' },
-    { id: 3, email: X('2873@qq.example', 'linxia@icloud.example'), displayName: ME, label: X('个人 · QQ', 'Personal · iCloud'), color: '#3E7C5A', provider: X('qq', 'icloud') },
-    { id: 4, email: 'zx.lin@outlook.example', displayName: ME, label: 'Outlook', color: '#8A5A9E', provider: 'outlook' },
-  ].map((a) => ({ imapHost: '', imapPort: 993, smtpHost: '', smtpPort: 465, smtpTls: true, saveSent: true, aiAllowed: true, signature: '', auth: a.provider === 'outlook' || a.provider === 'gmail' ? 'oauth' : 'password', focus: ['询盘', '待办', '账单'], aiLevel: 'full', ...a }))
+    { id: 1, email: 'lin@lumenhome.example', displayName: ME, label: X('外贸 · Gmail', 'Sales · Gmail'), color: '#D4441F', provider: 'gmail', proxyMode: 'custom', proxyAddr: '127.0.0.1:7890', notifyMode: 'all' },
+    { id: 2, email: 'zhixia@lumen.example', displayName: ME, label: X('公司邮箱', 'Work'), color: '#1B4A80', provider: 'imap', notifyMode: 'inherit' },
+    { id: 3, email: X('2873@qq.example', 'linxia@icloud.example'), displayName: ME, label: X('个人 · QQ', 'Personal · iCloud'), color: '#3E7C5A', provider: X('qq', 'icloud'), aiLevel: 'classify', notifyMode: 'none' },
+    { id: 4, email: 'zx.lin@outlook.example', displayName: ME, label: 'Outlook', color: '#8A5A9E', provider: 'outlook', aiAllowed: false, notifyMode: 'important' },
+  ].map((a) => ({ imapHost: 'imap.example.com', imapPort: 993, smtpHost: 'smtp.example.com', smtpPort: 465, smtpTls: true, saveSent: true, aiAllowed: true, signature: '', auth: a.provider === 'outlook' || a.provider === 'gmail' ? 'oauth' : 'password', focus: ['询盘', '待办', '账单'], aiLevel: 'full', history: 60, proxyMode: 'global', proxyAddr: '', proxyUser: '', proxyHasPass: false, notifyMode: 'inherit', ...a }))
 
   let fid = 0
   const folders = []
@@ -83,7 +83,7 @@
     { id: 6, msgId: 109, accountId: 2, text: 'Book the annual health check', due: t(-11 * D), priority: 'normal', source: 'ai', srcSubject: msgs[9].subject, srcFrom: 'People Team' },
     { id: 7, msgId: null, accountId: null, text: 'Put together the Q4 trade show sample list', due: null, priority: 'normal', source: 'manual', srcSubject: '', srcFrom: '' },
   ]
-  const todos = (EN ? todosEn : todosZh).map((x) => ({ done: false, doneAt: null, created: t(1 * D), ...x }))
+  const todos = (EN ? todosEn : todosZh).map((x) => ({ done: false, doneAt: null, created: t(1 * D), parentId: null, ...x }))
 
   const marcoHtml = `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#222">
 <p>Hi Lin,</p>
@@ -111,7 +111,27 @@
   })
 
   const aiKeys = new Set(['default', 'demo2'])
-  const settings = { theme: 'light', fontSize: 13, density: 'standard', serifTitles: true, autostart: false, closeToTray: true, defaultAccount: 1, notify: 'important', remoteImages: 'ask', undoSendSecs: 5, notifyPreview: true, aiServices: [{ id: 'default', provider: 'deepseek', name: '', base: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash', modelFine: 'deepseek-v4-pro', modelBackup: '', enabled: true, keyOrigin: 'https://api.deepseek.com:443' }, { id: 'demo2', provider: 'qwen', name: '', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-flash', modelFine: 'qwen-plus', modelBackup: '', enabled: true, keyOrigin: 'https://dashscope.aliyuncs.com:443' }], aiAuto: true, aiTodos: true, aiScope: 'skip_bulk', aiDailyLimit: 200, language: EN ? 'en' : 'zh' }
+  const settings = {
+    theme: 'light', fontSize: 13, density: 'standard', serifTitles: true, autostart: false, closeToTray: true, defaultAccount: 1,
+    notify: 'normal', notifyPreview: true, notifyPreviewMode: 'full', notifyShowCode: true, notifySound: true,
+    notifyDndEnabled: true, notifyDndStart: 22 * 60, notifyDndEnd: 8 * 60, notifySuppressForeground: true,
+    remoteImages: 'ask', undoSendSecs: 5,
+    aiServices: [{ id: 'default', provider: 'deepseek', name: '', base: 'https://api.deepseek.com/v1', model: 'deepseek-v4-flash', modelFine: 'deepseek-v4-pro', modelBackup: '', enabled: true, keyOrigin: 'https://api.deepseek.com:443' }, { id: 'demo2', provider: 'qwen', name: '', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-flash', modelFine: 'qwen-plus', modelBackup: '', enabled: true, keyOrigin: 'https://dashscope.aliyuncs.com:443' }],
+    aiAuto: true, aiTodos: true, aiScope: 'skip_bulk', aiDailyLimit: 200, aiTodoExpireDays: 14,
+    followupDays: 3, followupSkipForward: true, followupIgnore: ['@company.example', 'noreply@vendor.example'],
+    proxyMode: 'custom', proxyAddr: '127.0.0.1:7890', language: EN ? 'en' : 'zh', mcpRead: true, mcpWrite: false,
+  }
+  const notifyStatus = {
+    platform: 'windows', installKind: 'installed', channel: 'system', aumid: 'co.kojoo.mail',
+    portableRegistered: false, registeredInRegistry: true, systemEnabled: true, appEnabled: true,
+    quietHoursActive: false, focusAssist: 'available', canOpenOsSettings: true,
+    lastError: null, lastSuccessAt: t(180e3),
+  }
+  const notifyDiag = [
+    { at: t(180e3), event: 'new_mail', result: 'sent_system', detail: 'aumid=co.kojoo.mail sound=true' },
+    { at: t(600e3), event: 'new_mail', result: 'suppressed_scope', detail: 'scope=normal bulk' },
+    { at: t(1800e3), event: 'startup', result: 'registered', detail: 'kind=installed aumid=co.kojoo.mail' },
+  ]
   if (window.__DEMO_THEME__) settings.theme = window.__DEMO_THEME__
   const counts = { inboxUnread: 12, important: 5, todos: todos.length, later: 2, drafts: 1, bills: 2, followups: 3 }
   const status = accounts.map((a) => ({ accountId: a.id, state: 'idle', error: '', errorKind: '', lastOk: t(60e3), fails: 0, progressDone: 0, progressTotal: 0, log: [] }))
@@ -127,7 +147,19 @@
   }
 
   const handlers = {
-    bootstrap: () => ({ accounts, folders, settings, status, aiConfigured: true, aiUsedToday: 37, counts, version: '0.2.2', oauth: ['gmail', 'outlook'], lang: EN ? 'en' : 'zh' }),
+    bootstrap: () => ({ accounts, folders, settings, status, aiConfigured: true, aiUsedToday: 37, counts, version: '0.5.0', portable: false, dataDir: '%APPDATA%\\KojooMail', exePath: '%LOCALAPPDATA%\\Kojoo Mail\\kojoomail.exe', oauth: ['gmail', 'outlook'], lang: EN ? 'en' : 'zh', proxyUser: 'demo', proxyHasPass: true }),
+    lock_status: () => ({ enabled: false, locked: false, theme: settings.theme, dataDir: '' }),
+    rule_list: () => [],
+    todo_impact: () => ({ total: 0, done: 0, open: 0, openWithDue: 0 }),
+    notification_status: () => notifyStatus,
+    notification_diagnostics: () => notifyDiag,
+    notification_test: () => ({ ok: true, channel: notifyStatus.channel, message: X('已发送系统通知，请留意屏幕右下角或通知中心', 'System notification sent') }),
+    save_notification_settings: ({ patch }) => Object.assign(settings, patch || {}),
+    notification_set_channel: ({ channel }) => { notifyStatus.channel = channel; return notifyStatus },
+    notification_register_windows: () => { notifyStatus.portableRegistered = true; notifyStatus.channel = 'system'; return notifyStatus },
+    notification_unregister_windows: () => { notifyStatus.portableRegistered = false; notifyStatus.channel = 'portable'; return notifyStatus },
+    notification_open_settings: () => null,
+    save_proxy_auth: ({ user, clear }) => (clear ? { user: '', hasPass: false } : { user: user || '', hasPass: true }),
     ui_lang: () => (EN ? 'en' : 'zh'),
     get_counts: () => counts,
     get_folders: () => folders,

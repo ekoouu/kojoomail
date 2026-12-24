@@ -31,7 +31,7 @@ export const PROVIDERS: Provider[] = [
   {
     id: 'gmail', name: 'Gmail', glyph: 'G', method: L('应用专用密码', 'App password'), imapHost: 'imap.gmail.com', imapPort: 993, smtpHost: 'smtp.gmail.com', smtpPort: 465, smtpTls: true,
     saveSent: false, domains: ['gmail.com', 'googlemail.com'], codeLabel: L('应用专用密码', 'app password'),
-    help: L('1. 先给 Google 账号开启「两步验证」；2. 点右上角链接新建一个应用名称（如 Kojoo Mail），复制生成的 16 位密码直接粘贴（空格会自动去掉）。不是谷歌登录密码；国内需要能访问谷歌的网络。如果那个页面提示「此设置不适用于你的账号」：公司 / 学校的账号是管理员关掉了应用专用密码，要请管理员打开；开了「高级保护」的账号用不了应用专用密码。', '1. Turn on 2-Step Verification on your Google account; 2. Click the link above, create an app password (e.g. Kojoo Mail), and paste the 16-character code here (spaces are ignored). It is not your Google login password. If that page says the setting isn\'t available for your account: on a work or school account, the admin has turned app passwords off and needs to turn them on; accounts in Advanced Protection can\'t use app passwords.'),
+    help: L('1. 先给 Google 账号开启「两步验证」；2. 点右上角链接新建应用密码（名称填 Kojoo Mail），复制 16 位密码直接粘贴（空格会自动去掉，不是谷歌登录密码）；国内需能访问谷歌的网络。公司 / 学校账号禁用应用专用密码或开启「高级保护」时，可点右下角改用自备 Google 客户端 ID 一键登录。', '1. Turn on 2-Step Verification on your Google account; 2. Click the link above, create an app password (e.g. Kojoo Mail), and paste the 16-character code here (spaces are ignored; not your Google login password). For work/school accounts without app passwords or accounts in Advanced Protection, use your own Google Client ID below.'),
     helpUrl: 'https://myaccount.google.com/apppasswords',
     helpLabel: L('去生成应用专用密码', 'Create app password'),
     oauth: { brand: L('谷歌', 'Google') },

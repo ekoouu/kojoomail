@@ -92,30 +92,75 @@ export function Rules() {
     try { await api.ruleDelete(r.id); load() } catch (e) { s.toast(errText(e), { kind: 'err' }) }
   }
 
+  const templates: { title: string; desc: string; icon: string; draft: Draft }[] = [
+    {
+      title: L('代码与系统通知自动归档', 'Auto-archive code & CI notices'),
+      desc: L('发件人包含 notifications@github.com → 标为已读并归档', 'From contains notifications@github.com → mark read & archive'),
+      icon: 'archive',
+      draft: { id: 0, name: L('GitHub 通知自动归档', 'GitHub notices'), enabled: true, accountId: null, matchAll: true, conds: [{ field: 'from', op: 'contains', value: 'notifications@github.com' }], stop: false, dest: 'archive', folder: '', seen: 'read', flag: '' },
+    },
+    {
+      title: L('发票与账单自动标重点', 'Flag invoices & bills'),
+      desc: L('主题包含「发票」或「Invoice」→ 标为重点', 'Subject contains "发票" or "Invoice" → flag'),
+      icon: 'receipt',
+      draft: { id: 0, name: L('发票自动标重点', 'Flag invoices'), enabled: true, accountId: null, matchAll: false, conds: [{ field: 'subject', op: 'contains', value: '发票' }, { field: 'subject', op: 'contains', value: 'Invoice' }], stop: false, dest: '', folder: '', seen: '', flag: 'flag' },
+    },
+    {
+      title: L('Newsletter 静默标已读', 'Mark newsletters read'),
+      desc: L('发件人包含 newsletter → 标为已读（不再弹提醒）', 'From contains newsletter → mark as read'),
+      icon: 'mail',
+      draft: { id: 0, name: L('订阅通讯静默已读', 'Quiet newsletters'), enabled: true, accountId: null, matchAll: true, conds: [{ field: 'from', op: 'contains', value: 'newsletter' }], stop: false, dest: '', folder: '', seen: 'read', flag: '' },
+    },
+  ]
+
   return (
     <>
-      <div><h1>{L('邮件规则', 'Mail rules')}</h1><p className="lead">{L('新邮件到达收件箱时，按从上到下的顺序自动处理；同一类动作以排在前面的规则为准。只对新到的邮件生效，规则在这台电脑上执行。', 'When new mail arrives in the inbox, rules run from top to bottom; for the same kind of action, the rule higher up wins. Rules only apply to newly arrived mail and run on this computer.')}</p></div>
-      <section>
-        <div className="group sq">
-          {list && list.length === 0 && <div className="gr" style={{ color: 'var(--sec)', fontSize: 13 }}>{L('还没有规则。比如：发件人包含「github」→ 标为已读并归档。', 'No rules yet. For example: From contains "github" → mark as read and archive.')}</div>}
-          {list?.map((r, i) => (
-            <div key={r.id} className="gr" style={{ gap: 10, alignItems: 'center' }}>
-              <Switch label={L('启用这条规则', 'Enable this rule')} on={r.enabled} onChange={(v) => save({ ...r, enabled: v })} />
-              <div className="grow" style={{ opacity: r.enabled ? 1 : 0.55 }}>
-                <div className="lbl truncate">{r.name || L('未命名规则', 'Untitled rule')}</div>
-                <div className="sub" style={{ lineHeight: 1.45, wordBreak: 'break-word' }}>{ruleSummary(r, s.accounts, s.folders)}</div>
+      <div>
+        <h1>{L('邮件规则', 'Mail rules')}</h1>
+        <p className="lead">{L('新邮件到达收件箱时从上到下自动处理，命中移走或标已读的邮件不会再弹打扰提醒。规则只在本机执行，绝不删信或发信。', 'Automatically process newly arrived inbox mail from top to bottom. Matched mail that is moved or marked read stays quiet. Rules run locally and never delete or send.')}</p>
+      </div>
+      {list && list.length === 0 ? (
+        <section>
+          <h2 className="gh">{L('快速开始模板', 'Starter templates')}</h2>
+          <div className="rule-tpl-grid">
+            {templates.map((tpl) => (
+              <button key={tpl.title} type="button" className="rule-tpl sq" onClick={() => setEdit(tpl.draft)}>
+                <span className="set-row-ico sq"><Icon name={tpl.icon} size={16} /></span>
+                <div className="rule-tpl-t">{tpl.title}</div>
+                <div className="rule-tpl-d">{tpl.desc}</div>
+                <span className="rule-tpl-cta">{L('一键套用 →', 'Use template →')}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : (
+        <section>
+          <div className="gh row" style={{ marginRight: 14 }}>
+            <span>{L(`${list?.length ?? 0} 条规则（按顺序执行）`, `${list?.length ?? 0} rules (top to bottom)`)}</span>
+          </div>
+          <div className="group sq">
+            {list?.map((r, i) => (
+              <div key={r.id} className="gr set-gr" style={{ gap: 12 }}>
+                <Switch label={L('启用这条规则', 'Enable this rule')} on={r.enabled} onChange={(v) => save({ ...r, enabled: v })} />
+                <div className="grow" style={{ opacity: r.enabled ? 1 : 0.55 }}>
+                  <div className="lbl row" style={{ gap: 6 }}>
+                    <span className="truncate">{r.name || L('未命名规则', 'Untitled rule')}</span>
+                    {r.stop && <span className="tag">{L('命中即止', 'Stop after')}</span>}
+                  </div>
+                  <div className="sub" style={{ lineHeight: 1.5, wordBreak: 'break-word', marginTop: 2 }}>{ruleSummary(r, s.accounts, s.folders)}</div>
+                </div>
+                <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                  <button className="tb" aria-label={L('上移', 'Move up')} disabled={i === 0} onClick={() => move(i, -1)}><Icon name="up" size={15} /></button>
+                  <button className="tb" aria-label={L('下移', 'Move down')} disabled={i === list.length - 1} onClick={() => move(i, 1)}><Icon name="down" size={15} /></button>
+                  <button className="btn sm sq" aria-label={L('编辑', 'Edit')} onClick={() => setEdit(toDraft(r))}>{L('编辑', 'Edit')}</button>
+                  <button className="btn sm sq" aria-label={L('复制', 'Duplicate')} onClick={() => save({ ...r, id: 0, name: (r.name || L('未命名规则', 'Untitled rule')) + L(' 副本', ' copy') })}>{L('复制', 'Duplicate')}</button>
+                  <button className="btn sm sq danger" aria-label={L('删除', 'Delete')} onClick={() => remove(r)}>{L('删除', 'Delete')}</button>
+                </div>
               </div>
-              <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-                <button className="tb" aria-label={L('上移', 'Move up')} disabled={i === 0} onClick={() => move(i, -1)}><Icon name="up" size={15} /></button>
-                <button className="tb" aria-label={L('下移', 'Move down')} disabled={i === list.length - 1} onClick={() => move(i, 1)}><Icon name="down" size={15} /></button>
-                <button className="btn sm sq" aria-label={L('编辑', 'Edit')} onClick={() => setEdit(toDraft(r))}>{L('编辑', 'Edit')}</button>
-                <button className="btn sm sq" aria-label={L('复制', 'Duplicate')} onClick={() => save({ ...r, id: 0, name: (r.name || L('未命名规则', 'Untitled rule')) + L(' 副本', ' copy') })}>{L('复制', 'Duplicate')}</button>
-                <button className="btn sm sq danger" aria-label={L('删除', 'Delete')} onClick={() => remove(r)}>{L('删除', 'Delete')}</button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
+            ))}
+          </div>
+        </section>
+      )}
       <div><button className="btn primary sq" onClick={() => setEdit(toDraft(null))}><Icon name="plus" size={15} />{L('新建规则', 'New rule')}</button></div>
       {edit && <RuleSheet init={edit} onClose={() => setEdit(null)} onSave={async (r) => { if (await save(r)) setEdit(null) }} />}
     </>

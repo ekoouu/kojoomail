@@ -55,6 +55,11 @@ pub fn is_locked() -> bool {
     LOCKED.load(Ordering::SeqCst)
 }
 
+/// 已锁定，或窗口刚收起进入 3 秒落锁过渡期（两者都不得在通知里泄露任何邮件内容）
+pub fn is_locked_or_pending() -> bool {
+    LOCKED.load(Ordering::SeqCst) || PENDING.load(Ordering::SeqCst)
+}
+
 fn enabled() -> bool {
     SAVED.lock().unwrap().hash.is_some()
 }
@@ -123,6 +128,7 @@ pub fn lock(app: &AppHandle) {
         LOCKED.store(true, Ordering::SeqCst);
     }
     let _ = app.emit("app-lock", ());
+    crate::notify::on_lock();
 }
 
 /// 窗口关到托盘时：先让界面把写到一半的邮件存成草稿（锁上之后存草稿会被拒），它存完会调 lock_now。
@@ -134,6 +140,7 @@ pub fn request(app: &AppHandle) {
         return;
     }
     PENDING.store(true, Ordering::SeqCst);
+    crate::notify::on_lock();
     let _ = app.emit("app-lock-request", ());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

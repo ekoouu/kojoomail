@@ -20,6 +20,17 @@ export function laterOptions(): [string, number][] {
   return opts
 }
 
+export function followupOptions(): [string, number][] {
+  const now = new Date()
+  const at = (days: number, h = 9) => { const x = new Date(now); x.setDate(now.getDate() + days); x.setHours(h, 0, 0, 0); return Math.floor(x.getTime() / 1000) }
+  const monDays = ((8 - now.getDay()) % 7) || 7
+  return [
+    [L('明天上午（9:00）', 'Tomorrow morning (9:00)'), at(1)],
+    [L('2 天后（9:00）', 'In 2 days (9:00)'), at(2)],
+    [L('下周一（9:00）', 'Next Monday (9:00)'), at(monDays)],
+  ]
+}
+
 /** 这些邮件都在同一个账号里就返回账号 id（跨账号不能移到某个具体文件夹） */
 function sameAccount(ids: number[]): number | null {
   const s = useApp.getState()
@@ -103,6 +114,35 @@ export function mailMenu(m: MsgLite, ids: number[]): MenuItem[] {
     { label: allSeen ? L('标为未读', 'Mark as unread') : L('标为已读', 'Mark as read'), icon: 'mail', key: 'U', run: () => { s.mark(ids, { seen: !allSeen }); if (ids.length > 1) s.set({ checked: new Set() }) } },
     { label: allFlagged ? L('取消重点', 'Remove from Important') : L('标为重点', 'Mark as important'), icon: 'flag', key: 'S', run: () => { s.mark(ids, { flagged: !allFlagged }); if (ids.length > 1) s.set({ checked: new Set() }) } },
     ...laterOptions().map(([label, t]): MenuItem => ({ label: L(`稍后处理：${label}`, `Snooze: ${label}`), icon: 'clock', run: () => s.later(ids, t) })),
+    ...(ids.length === 1 && m.role === 'sent' ? [
+      'sep' as const,
+      ...followupOptions().map(([label, ts]): MenuItem => ({
+        label: L(`设跟进提醒：${label}`, `Follow up: ${label}`),
+        icon: 'wait',
+        run: async () => {
+          try { await api.followupSet(m.id, { at: ts }); s.reloadOpen(); s.refreshMeta(); s.toast(L(`已设跟进提醒：${label}`, `Follow-up set for ${label}`)) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+        },
+      })),
+      ...(m.followupAt ? [{
+        label: L('恢复默认跟进规则', 'Reset to default follow-up'),
+        icon: 'wait',
+        run: async () => {
+          try { await api.followupSet(m.id, { clearAt: true }); s.reloadOpen(); s.refreshMeta(); s.toast(L('已恢复默认跟进规则', 'Reset to default follow-up rule')) } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+        },
+      } as MenuItem] : []),
+      {
+        label: L('不用跟进', 'No follow-up needed'),
+        icon: 'ban',
+        run: async () => {
+          try {
+            await api.followupSet(m.id, { off: true })
+            s.reloadOpen()
+            s.refreshMeta()
+            s.toast(L('这封不再提醒跟进', "Won't remind you to follow up on this one"), { action: { label: L('撤销', 'Undo'), run: () => { api.followupSet(m.id, { off: false }).then(() => { s.reloadOpen(); s.refreshMeta() }).catch(() => {}) } }, ttl: 6000 })
+          } catch (e) { s.toast(errText(e), { kind: 'err' }) }
+        },
+      },
+    ] : []),
     'sep',
   )
   if (anyNotInbox) items.push({ label: L('移回收件箱', 'Move to Inbox'), icon: 'inbox', run: () => s.move(ids, 'inbox', L('移回收件箱', 'moved to Inbox')) })

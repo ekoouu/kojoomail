@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ask } from '../lib/ask'
+import { ask, isConfirmOpen } from '../lib/ask'
 import { open as pickFiles } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { Icon } from '../icons'
@@ -343,7 +343,7 @@ export default function Compose() {
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if (s.composeMin) return
+      if (s.composeMin || isConfirmOpen()) return
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send() }
     }
     window.addEventListener('keydown', h)

@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 pub struct SmtpCfg {
+    pub account_id: Option<i64>,
     pub host: String,
     pub port: u16,
     pub tls: bool,
@@ -85,26 +86,36 @@ const NO_RESP_EN: &str = "The outgoing server didn't respond: ";
 
 /// 连上、加密、登录
 async fn open(c: &SmtpCfg) -> Result<AsyncSmtpConnection> {
-    let (tcp, via_proxy) = crate::net::dial(&c.host, c.port).await.map_err(|e| anyhow!(tr!("连不上发信服务器：{e}", "Can't reach the outgoing mail server: {e}")))?;
-    let mut conn = if via_proxy {
-        // 不少代理节点封 SMTP 端口（iCloud 的 587 就是）：隧道建好了却收不到欢迎语，或者一直没动静。
-        // 只有这两种情况改直连再试；证书错、不支持 STARTTLS 之类直连也一样，照原样报
-        let first = match tokio::time::timeout(Duration::from_secs(15), handshake(c, tcp)).await {
-            Ok(Ok(conn)) => Ok(conn),
-            Ok(Err(x)) if !crate::i18n::starts_with_any(&x.to_string(), NO_RESP_ZH, NO_RESP_EN) => return Err(x),
-            Ok(Err(x)) => Err(x.to_string()),
-            Err(_) => Err(crate::i18n::t("15 秒没有响应", "no response in 15 seconds").to_string()),
-        };
-        match first {
-            Ok(conn) => conn,
-            Err(first) => {
-                let fail = |x: String| anyhow!(tr!("经代理连发信服务器失败（{first}），改直连也失败：{x}", "Connecting to the outgoing server through the proxy failed ({first}), and a direct connection also failed: {x}"));
-                let tcp = crate::net::dial_direct(&c.host, c.port).await.map_err(fail)?;
-                timed(20, handshake(c, tcp)).await.map_err(|x| fail(x.to_string()))?
+    let (tcp, via) = crate::net::dial_for(c.account_id, &c.host, c.port).await.map_err(|e| anyhow!(tr!("连不上发信服务器：{e}", "Can't reach the outgoing mail server: {e}")))?;
+    let mut conn = match via {
+        crate::net::DialVia::SystemProxy => {
+            // 不少系统代理节点封 SMTP 端口（iCloud 的 587 就是）：隧道建好了却收不到欢迎语，或者一直没动静。
+            // 仅「跟随系统代理」模式下这两种情况改直连再试；自定义代理严禁回退直连（避免绕过分账号/全局代理隔离）
+            let first = match tokio::time::timeout(Duration::from_secs(15), handshake(c, tcp)).await {
+                Ok(Ok(conn)) => Ok(conn),
+                Ok(Err(x)) if !crate::i18n::starts_with_any(&x.to_string(), NO_RESP_ZH, NO_RESP_EN) => return Err(x),
+                Ok(Err(x)) => Err(x.to_string()),
+                Err(_) => Err(crate::i18n::t("15 秒没有响应", "no response in 15 seconds").to_string()),
+            };
+            match first {
+                Ok(conn) => conn,
+                Err(first) => {
+                    let fail = |x: String| anyhow!(tr!("经代理连发信服务器失败（{first}），改直连也失败：{x}", "Connecting to the outgoing server through the proxy failed ({first}), and a direct connection also failed: {x}"));
+                    let tcp = crate::net::dial_direct(&c.host, c.port).await.map_err(fail)?;
+                    timed(20, handshake(c, tcp)).await.map_err(|x| fail(x.to_string()))?
+                }
             }
         }
-    } else {
-        handshake(c, tcp).await?
+        crate::net::DialVia::CustomProxy => {
+            // 用户显式指定了自定义代理（全局或分账号）：绝不偷偷回退直连，连不上或被代理封端口直接报错
+            timed(20, handshake(c, tcp)).await.map_err(|x| {
+                anyhow!(tr!(
+                    "经自定义代理连发信服务器失败（已按设置禁用直连回退）：{x}",
+                    "Connecting to the outgoing server through the custom proxy failed (direct fallback is disabled): {x}"
+                ))
+            })?
+        }
+        crate::net::DialVia::Direct => handshake(c, tcp).await?,
     };
     login(c, &mut conn).await?;
     Ok(conn)

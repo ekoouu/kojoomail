@@ -104,11 +104,14 @@ export default function DigestPage() {
               </Section>
             )}
 
-            {d.followupTotal > 0 && (
-              <Section icon="wait" title={L('待跟进', 'Follow up')} count={d.followupTotal} hint={L('发出 3 天以上，对方还没回', 'Sent over 3 days ago, no reply yet')} more={{ label: L('全部', 'All'), run: () => s.go({ kind: 'followup' }) }}>
+            {d.followupTotal > 0 && (() => {
+              const fd = s.settings?.followupDays ?? 3
+              return (
+              <Section icon="wait" title={L('待跟进', 'Follow up')} count={d.followupTotal} hint={L(`发出 ${fd} 天以上或已到设定时间，对方还没回`, `Over ${fd} ${fd === 1 ? 'day' : 'days'} without reply or scheduled for follow-up`)} more={{ label: L('全部', 'All'), run: () => s.go({ kind: 'followup' }) }}>
                 {d.followups.map((x) => row(x, L(`${daysAgo(x.date)} 天没回`, `${daysAgo(x.date)}d no reply`), 'followup'))}
               </Section>
-            )}
+              )
+            })()}
 
             {d.bills.length > 0 && (
               <Section icon="receipt" title={L('最近一周的账单', 'Bills this week')} count={d.bills.length} more={{ label: L('账单发票', 'Bills & invoices'), run: () => s.go({ kind: 'bills' }) }}>

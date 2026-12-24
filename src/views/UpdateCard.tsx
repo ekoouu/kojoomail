@@ -1,7 +1,8 @@
 import { useApp } from '../store'
 import { api, errText } from '../lib/api'
-import { L } from '../lib/i18n'
+import { EN, L } from '../lib/i18n'
 import { Icon } from '../icons'
+import { GITHUB_REPO, openQQGroupSheet } from './Community'
 
 const RELEASES = 'https://github.com/ekoouu/kojoomail/releases'
 /** 卡片里最多列几条改动，其余的去发布页看 */
@@ -59,6 +60,18 @@ export default function UpdateCard() {
           <div className="upd-foot">
             <button className="btn" onClick={later}>{L('以后再说', 'Later')}</button>
             <button className="btn primary" onClick={() => install(u.version)}>{portable ? L('去下载', 'Get it') : u.phase === 'error' ? L('再试一次', 'Try again') : L('更新并重启', 'Update and restart')}</button>
+          </div>
+          <div className="upd-comm">
+            <span>{L('觉得好用？', 'Enjoying it?')}</span>
+            <button type="button" onClick={() => api.openUrl(GITHUB_REPO).catch((e) => toast(errText(e), { kind: 'err' }))}>
+              <Icon name="star" size={12} />{L('点颗 Star', 'Star on GitHub')}
+            </button>
+            {!EN && (
+              <>
+                <span className="upd-sep">·</span>
+                <button type="button" onClick={openQQGroupSheet}>QQ 交流群</button>
+              </>
+            )}
           </div>
         </>
       )}

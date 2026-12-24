@@ -119,13 +119,19 @@ export function LockSettings() {
     <section>
       <h2 className="gh">{L('打开时验证密码', 'Password on open')}</h2>
       <div className="group sq">
-        <div className="gr" style={{ padding: '8px 14px' }}>
-          <div>
-            <div className="lbl">{L('打开 Kojoo Mail 要先输密码', 'Ask for a password when Kojoo Mail opens')}</div>
+        <div className="gr set-gr">
+          <span className={`set-row-ico sq${enabled ? ' on' : ''}`}><Icon name="lock" size={16} /></span>
+          <div className="grow">
+            <div className="lbl row" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <span>{L('打开 Kojoo Mail 要先输密码', 'Ask for a password when Kojoo Mail opens')}</span>
+              {enabled !== null && (
+                <span className={`mcp-pill${enabled ? ' on' : ''}`}>{enabled ? L('已开启', 'Enabled') : L('未开启', 'Off')}</span>
+              )}
+            </div>
             <div className="sub">
               {L(
-                '启动时、窗口关掉再打开时要输密码；锁着的时候新邮件通知不显示发件人和主题。它防的是别人顺手点开你的邮箱；邮件在硬盘上并没有加密，能直接翻这台电脑硬盘的人防不住，已经打开的 MCP（给 AI 助手用的）也不受它管。',
-                "You'll be asked when the app starts and when its window is reopened after being closed; while locked, new-mail notifications hide the sender and subject. It keeps someone from casually opening your mail. Mail isn't encrypted on disk, so it doesn't stop a person who can read this computer's drive, and MCP access you've turned on for AI assistants isn't covered.",
+                '启动或从托盘重新打开时验证密码，锁着时新邮件通知自动隐藏发件人与主题。防别人顺手点开，不等同于磁盘加密，也不限制已开启的 MCP。',
+                'Require a password on launch or when reopening from tray; hides notification content while locked. Prevents casual snooping (not disk encryption; does not restrict enabled MCP).',
               )}
             </div>
           </div>
@@ -140,7 +146,7 @@ export function LockSettings() {
           )}
         </div>
         {mode && (
-          <div className="gr" style={{ alignItems: 'flex-start', padding: '12px 14px' }}>
+          <div className="gr set-gr" style={{ alignItems: 'flex-start', paddingLeft: 58 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {mode !== 'on' && pwField(L('现在的密码', 'Current password'), cur, setCur, true)}
               {mode !== 'off' && pwField(L('新密码（至少 4 个字）', 'New password (4+ characters)'), a, setA, mode === 'on')}

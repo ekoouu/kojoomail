@@ -60,6 +60,19 @@ pub fn origin_of(base: &str) -> String {
 pub const AI_DEFAULT_ID: &str = "default";
 pub const AI_MAX_SERVICES: usize = 8;
 
+fn default_notify_legacy() -> String {
+    "important".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_dnd_start() -> u16 {
+    22 * 60
+}
+fn default_dnd_end() -> u16 {
+    8 * 60
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -72,12 +85,31 @@ pub struct Settings {
     pub autostart: bool,
     pub close_to_tray: bool,
     pub default_account: Option<i64>,
-    /// important | all | none
+    /// all（全部）| normal（排除订阅广告，0.5.0 新装默认）| important（仅重点与询盘，老用户升级保留）| none（不提醒）
+    #[serde(default = "default_notify_legacy")]
     pub notify: String,
-    /// 通知里显示主题和 AI 摘要；关掉只显示发件人
+    /// 兼容旧版字段：通知里显示主题和摘要（随 notify_preview_mode 同步）
     pub notify_preview: bool,
-    /// 新邮件通知带系统提示音（只在 Mac 上生效；默认开）
+    /// 通知预览三档：""（按旧 notify_preview 推导）| full（显示内容）| sender（仅发件人）| hidden（隐藏全部）
+    #[serde(default)]
+    pub notify_preview_mode: String,
+    /// 通知中自动前置显示验证码（仅在预览为 full 且未锁定时生效，默认开）
+    #[serde(default = "default_true")]
+    pub notify_show_code: bool,
+    /// 新邮件通知带系统提示音（全平台生效；默认开）
     pub notify_sound: bool,
+    /// 免打扰时段开关（按本机当地时间，支持跨午夜，默认关）
+    #[serde(default)]
+    pub notify_dnd_enabled: bool,
+    /// 免打扰开始分钟（0..1439，默认 22:00 = 1320）
+    #[serde(default = "default_dnd_start")]
+    pub notify_dnd_start: u16,
+    /// 免打扰结束分钟（0..1439，默认 08:00 = 480）
+    #[serde(default = "default_dnd_end")]
+    pub notify_dnd_end: u16,
+    /// 主窗口可见且获焦时不弹系统通知（默认关）
+    #[serde(default)]
+    pub notify_suppress_foreground: bool,
     /// ask | always
     pub remote_images: String,
     pub undo_send_secs: u32,
@@ -111,6 +143,16 @@ pub struct Settings {
     pub mcp_read: bool,
     /// 允许外部 AI Agent 通过 MCP 存草稿、标已读、移动邮件（默认关；要 mcp_read 也开着才生效）
     pub mcp_write: bool,
+    /// 用户自备的 Google OAuth 桌面客户端 ID（BYOC，可选；对应的 Client Secret 存在系统凭据库 `secret::GOOGLE_OAUTH_SECRET`）
+    pub google_oauth_client_id: String,
+    /// AI 生成且未标截止日期的待办多少天后自动过期隐藏（0 = 永不过期，默认 14 天，#78）
+    pub ai_todo_expire_days: i64,
+    /// 已发送邮件满几天未回复列入「待跟进」（1~30 天，默认 3 天，#30）
+    pub followup_days: i64,
+    /// 待跟进自动排除转发邮件（Fw: / Fwd: / 转发:，默认开，#30）
+    pub followup_skip_forward: bool,
+    /// 待跟进忽略的收件人邮箱或域名（如 alice@corp.com 或 @corp.com，小写，最多 50 条，#30）
+    pub followup_ignore: Vec<String>,
 }
 
 impl Default for Settings {
@@ -123,9 +165,15 @@ impl Default for Settings {
             autostart: false,
             close_to_tray: true,
             default_account: None,
-            notify: "important".into(),
+            notify: "normal".into(),
             notify_preview: true,
+            notify_preview_mode: "full".into(),
+            notify_show_code: true,
             notify_sound: true,
+            notify_dnd_enabled: false,
+            notify_dnd_start: 22 * 60,
+            notify_dnd_end: 8 * 60,
+            notify_suppress_foreground: false,
             remote_images: "ask".into(),
             undo_send_secs: 5,
             // 默认不接任何服务：用户在设置里选服务商、填密钥后才启用
@@ -147,6 +195,11 @@ impl Default for Settings {
             proxy_addr: String::new(),
             mcp_read: false,
             mcp_write: false,
+            google_oauth_client_id: String::new(),
+            ai_todo_expire_days: 14,
+            followup_days: 3,
+            followup_skip_forward: true,
+            followup_ignore: vec![],
         }
     }
 }
@@ -198,20 +251,80 @@ pub fn write_lock() -> std::sync::MutexGuard<'static, ()> {
     L.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 整理待跟进忽略列表：去空、小写、去重、最多 50 条
+pub fn clean_followup_ignore(list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in list {
+        let s: String = raw.trim().to_lowercase().chars().take(120).collect();
+        if s.is_empty() || s.chars().any(char::is_whitespace) {
+            continue;
+        }
+        if !out.contains(&s) {
+            out.push(s);
+            if out.len() >= 50 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 规范化通知相关设置：保留老用户原有档位、兼容旧 notify_preview 布尔值、限制免打扰分钟范围
+pub fn normalize_notify(s: &mut Settings) {
+    if !["all", "normal", "important", "none"].contains(&s.notify.as_str()) {
+        s.notify = "important".into();
+    }
+    if !["full", "sender", "hidden"].contains(&s.notify_preview_mode.as_str()) {
+        s.notify_preview_mode = if s.notify_preview { "full".into() } else { "sender".into() };
+    }
+    s.notify_preview = s.notify_preview_mode == "full";
+    s.notify_dnd_start = s.notify_dnd_start.min(1439);
+    s.notify_dnd_end = s.notify_dnd_end.min(1439);
+}
+
+/// 同步全局代理设置与凭据到 net.rs（凭据必须与当前代理地址绑定，换了地址绝不发旧密码；无效自定义地址进入阻断状态）
+pub fn apply_global_proxy(s: &Settings) {
+    let clean = if s.proxy_mode == "custom" { crate::net::clean_addr(&s.proxy_addr) } else { None };
+    let auth = match (&clean, crate::secret::vault_loaded(), crate::commands::is_proxy_key_cleared(crate::secret::PROXY_AUTH_GLOBAL)) {
+        (Some(addr), true, false) => crate::secret::get(crate::secret::PROXY_AUTH_GLOBAL)
+            .and_then(|raw| crate::secret::decode_proxy_auth_for(&raw, addr))
+            .map(|(user, pass)| crate::net::ProxyAuth { user, pass }),
+        _ => None,
+    };
+    let effective_addr = if s.proxy_mode == "custom" { clean.as_deref().unwrap_or(s.proxy_addr.as_str()) } else { "" };
+    crate::net::configure_with_auth(&s.proxy_mode, effective_addr, auth);
+}
+
 pub fn load(ctx: &Ctx) -> Settings {
     if let Some(s) = ctx.settings_cache.lock().unwrap().clone() {
         return s;
     }
     let mut s: Settings = {
         let st = ctx.store.lock().unwrap();
-        st.setting("app").and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+        match st.setting("app") {
+            Some(v) => serde_json::from_str(&v).unwrap_or_default(),
+            None => Settings::default(),
+        }
     };
     if !s.mcp_read {
         s.mcp_write = false;
     }
+    s.ai_todo_expire_days = s.ai_todo_expire_days.clamp(0, 90);
+    s.followup_days = s.followup_days.clamp(1, 30);
+    s.followup_ignore = clean_followup_ignore(&s.followup_ignore);
+    // 旧版迁移：若普通设置里残留含 `@` 凭据的旧代理地址，立即清空地址（保留 proxy_mode="custom" 继续阻断连接），绝不让旧密码泄漏到日志或备份
+    if s.proxy_addr.contains('@') {
+        s.proxy_addr.clear();
+        if let Ok(json) = serde_json::to_string(&s) {
+            let st = ctx.store.lock().unwrap();
+            let _ = st.set_setting("app", &json);
+        }
+        crate::applog::warn("检测到旧版全局代理地址含内嵌账密，已清空地址并暂停连接，请前往「设置 → 隐私与网络」重新填写代理地址与认证");
+    }
+    normalize_notify(&mut s);
     normalize_ai(&mut s);
     crate::i18n::apply(&s.language);
-    crate::net::configure(&s.proxy_mode, &s.proxy_addr);
+    apply_global_proxy(&s);
     *ctx.settings_cache.lock().unwrap() = Some(s.clone());
     s
 }
@@ -222,8 +335,15 @@ pub fn save(ctx: &Ctx, s: &Settings) -> anyhow::Result<()> {
     s.ai_daily_limit = s.ai_daily_limit.clamp(0, 5000);
     s.undo_send_secs = s.undo_send_secs.min(30);
     s.ai_custom = s.ai_custom.trim().chars().take(500).collect();
+    s.ai_todo_expire_days = s.ai_todo_expire_days.clamp(0, 90);
+    s.followup_days = s.followup_days.clamp(1, 30);
+    s.followup_ignore = clean_followup_ignore(&s.followup_ignore);
+    if s.notify_dnd_enabled && s.notify_dnd_start.min(1439) == s.notify_dnd_end.min(1439) {
+        anyhow::bail!(crate::i18n::t("免打扰开始时间和结束时间不能相同", "Quiet hours start and end times cannot be the same"));
+    }
+    normalize_notify(&mut s);
     normalize_ai(&mut s);
-    if!["auto", "zh", "en"].contains(&s.language.as_str()) {
+    if !["auto", "zh", "en"].contains(&s.language.as_str()) {
         s.language = "auto".into();
     }
     if !["system", "off", "custom"].contains(&s.proxy_mode.as_str()) {
@@ -233,18 +353,19 @@ pub fn save(ctx: &Ctx, s: &Settings) -> anyhow::Result<()> {
     if s.proxy_mode == "custom" {
         match crate::net::clean_addr(&s.proxy_addr) {
             Some(a) => s.proxy_addr = a,
-            None => anyhow::bail!(crate::i18n::t("代理地址要写成 主机:端口，比如 127.0.0.1:7890（只支持 HTTP 代理）", "Enter the proxy as host:port, for example 127.0.0.1:7890 (HTTP proxies only)")),
+            None => anyhow::bail!(crate::i18n::t("代理地址要写成 主机:端口，比如 127.0.0.1:7890（只支持 HTTP 代理，用户名和密码请填在下面单独的输入框）", "Enter the proxy as host:port, for example 127.0.0.1:7890 (HTTP proxies only; put username and password in the separate fields below)")),
         }
     }
     if !s.mcp_read {
         s.mcp_write = false;
     }
+    s.google_oauth_client_id = s.google_oauth_client_id.trim().chars().take(256).collect();
     {
         let st = ctx.store.lock().unwrap();
         st.set_setting("app", &serde_json::to_string(&s)?)?;
     }
     crate::i18n::apply(&s.language);
-    crate::net::configure(&s.proxy_mode, &s.proxy_addr);
+    apply_global_proxy(&s);
     *ctx.settings_cache.lock().unwrap() = Some(s);
     Ok(())
 }
