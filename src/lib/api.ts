@@ -276,7 +276,7 @@ export const api = {
   /** accountId：写信窗口里当前选的发件账号（它设了不用 AI 时也拦）；读信页直接起草时不用传 */
   aiDraft: (id: number, tone: string, lang: string, hint: string, accountId?: number) => call<string>('ai_draft', { id, tone, lang, hint, accountId: accountId ?? null }),
   aiRewrite: (text: string, op: string, arg: string, accountId: number) => call<string>('ai_rewrite', { text, op, arg, accountId }),
-  /** 翻译邮件正文：items 是正文里取出的文字段，按原顺序返回译文（后端按邮件+语言缓存） */
+  /** 翻译邮件标题和正文：items 是标题及正文文字段，按原顺序返回译文（后端按邮件+语言缓存） */
   aiTranslate: (id: number, lang: string, items: string[]) => call<string[]>('ai_translate', { id, lang, items }),
   saveSettings: (s: Settings) => call<Settings>('save_settings', { s }),
   saveNotificationSettings: (patch: NotificationPatch) => call<Settings>('save_notification_settings', { patch }),
