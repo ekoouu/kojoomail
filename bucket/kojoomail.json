@@ -1,5 +1,5 @@
 {
-    "version": "0.4.0",
+    "version": "0.5.0",
     "description": "Multi-account desktop email client with built-in AI (bring your own API key)",
     "homepage": "https://github.com/ekoouu/kojoomail",
     "license": "AGPL-3.0-only",
@@ -10,8 +10,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/ekoouu/kojoomail/releases/download/v0.4.0/KojooMail_0.4.0_x64-portable.zip",
-            "hash": "d52937fa38171b8a63f96d6656667848531cfbf48df65c76d9e96816a0789a29"
+            "url": "https://github.com/ekoouu/kojoomail/releases/download/v0.5.0/KojooMail_0.5.0_x64-portable.zip",
+            "hash": "7652e2c140e8e13106fd6309ab339ef2cf308285d967470813ee42a48c24497a"
         }
     },
     "shortcuts": [
