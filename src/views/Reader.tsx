@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { open as pickDir } from '@tauri-apps/plugin-dialog'
 import { ask } from '../lib/ask'
-import DOMPurify from 'dompurify'
+import { mailDoc, measureMailHeight } from '../lib/mailDoc'
 import { Icon } from '../icons'
 import { curRow, useApp } from '../store'
 import { api, errText, on, type Att, type MsgFull, type MsgLite } from '../lib/api'
@@ -509,21 +509,6 @@ function AiCard({ m }: { m: MsgFull }) {
   )
 }
 
-/** 邮件 HTML 清洗后包成独立文档：去脚本和表单，CSP 拦远程资源（allowRemote 时放行图片） */
-function mailDoc(html: string, allowRemote: boolean, head = '') {
-  const clean = DOMPurify.sanitize(html, {
-    WHOLE_DOCUMENT: true,
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'link', 'meta', 'base', 'frame', 'frameset'],
-    FORBID_ATTR: ['srcset'],
-    ADD_ATTR: ['target'],
-  })
-  const img = allowRemote ? 'data: https: http:' : 'data:'
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${img}; style-src 'unsafe-inline'; font-src data:">`
-  const base = `<style>html,body{margin:0;padding:0;background:#fff;color:#1F2A37;font:14px/1.6 -apple-system,'Segoe UI','Microsoft YaHei',sans-serif;word-break:break-word}img{max-width:100%;height:auto}a{color:#1B4A80}table{max-width:100%}pre{white-space:pre-wrap}</style>`
-  const out = clean.replace(/<head[^>]*>/i, (h) => h + csp + base).replace(/^(?![\s\S]*<head)/, csp + base)
-  return head ? out.replace(/<body[^>]*>/i, (b) => b + head) : out
-}
-
 /** 文字里像网址或域名的部分，取主机名（小写、去 www.） */
 function hostIn(t: string): string {
   const m = t.trim().match(/^(?:https?:\/\/)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#]|$)/i)
@@ -626,7 +611,8 @@ const REMOTE_RE = /<img[^>]+src\s*=\s*["']?\s*https?:|url\(\s*["']?\s*https?:/i
 function MailBody({ m }: { m: MsgFull }) {
   const s = useApp()
   const frame = useRef<HTMLIFrameElement>(null)
-  const [allowRemote, setAllowRemote] = useState(false)
+  const alwaysRemote = s.settings?.remoteImages === 'always'
+  const [allowRemote, setAllowRemote] = useState(alwaysRemote)
   const [height, setHeight] = useState(80)
   const [tr, setTr] = useState<{ busy: boolean; on: boolean; err: string }>({ busy: false, on: false, err: '' })
   const [plain, setPlain] = useState<string | null>(null)
@@ -635,7 +621,8 @@ function MailBody({ m }: { m: MsgFull }) {
   const docVer = useRef(0)
   curId.current = m.id
   const trLang = EN ? 'en' : 'zh'
-  useEffect(() => { setAllowRemote(s.settings?.remoteImages === 'always'); setHeight(80); setPlain(null) }, [m.id])
+  useEffect(() => { setAllowRemote(alwaysRemote); setPlain(null) }, [m.id, alwaysRemote])
+  useEffect(() => { setHeight(80) }, [m.id])
 
   const hasRemote = useMemo(() => REMOTE_RE.test(m.html), [m.html])
   const doc = useMemo(() => (m.html ? mailDoc(m.html, allowRemote) : ''), [m.html, allowRemote])
@@ -644,12 +631,29 @@ function MailBody({ m }: { m: MsgFull }) {
 
   const acc = s.accounts.find((a) => a.id === m.accountId)
   const canTr = s.aiConfigured && acc?.aiAllowed !== false
+  const ro = useRef<ResizeObserver | null>(null)
+  const boundDoc = useRef<Document | null>(null)
+  const cleanupDoc = useRef<(() => void) | null>(null)
+  useEffect(() => () => {
+    cleanupDoc.current?.()
+    cleanupDoc.current = null
+    ro.current?.disconnect()
+    boundDoc.current = null
+  }, [])
+
+  const fitDoc = useCallback((d: Document) => {
+    if (frame.current?.contentDocument !== d) return
+    const next = measureMailHeight(d, frame.current)
+    setHeight((cur) => (cur === next ? cur : next))
+  }, [])
+
   const runTr = async () => {
     if (tr.busy) return
     const id = m.id
     if (tr.on) {
       origs.current.forEach(({ n, t }) => { n.nodeValue = t })
       origs.current = []
+      if (frame.current?.contentDocument) fitDoc(frame.current.contentDocument)
       setPlain(null)
       setTr({ busy: false, on: false, err: '' })
       return
@@ -677,6 +681,7 @@ function MailBody({ m }: { m: MsgFull }) {
           n.nodeValue = lead + (out[i] ?? t.trim()) + trail
         })
         origs.current = nodes
+        fitDoc(d)
       } else {
         const lines = m.text.split('\n')
         const idxs = lines.map((l, i) => (l.trim() ? i : -1)).filter((i) => i >= 0)
@@ -699,9 +704,6 @@ function MailBody({ m }: { m: MsgFull }) {
     </div>
   ) : null
 
-  const ro = useRef<ResizeObserver | null>(null)
-  useEffect(() => () => ro.current?.disconnect(), [])
-
   // WebKit（macOS / Linux）：登记这封信的正文框，后端拦下跳转后靠它找到被点的是哪个链接（见 linkDocs）
   useEffect(() => {
     if (!IS_WEBKIT) return
@@ -710,15 +712,27 @@ function MailBody({ m }: { m: MsgFull }) {
     return () => { linkDocs.delete(get) }
   }, [])
 
-  // 用 iframe 自己的 onLoad（元素一创建就挂上）：在 useEffect 里再挂 load 监听，正文载入快时会错过，点链接就没反应
-  const onLoad = () => {
-    const d = frame.current?.contentDocument
-    if (!d) return
-    const fit = () => setHeight(Math.max(60, Math.min(d.documentElement.scrollHeight, 40000)))
+  const initDoc = useCallback((d: Document) => {
+    if (boundDoc.current === d) {
+      fitDoc(d)
+      return
+    }
+    if (!d.body) return
+    cleanupDoc.current?.()
+    boundDoc.current = d
+    const fit = () => fitDoc(d)
     fit()
     ro.current?.disconnect()
     ro.current = new ResizeObserver(fit)
     ro.current.observe(d.documentElement)
+    ro.current.observe(d.body)
+    // 远程图片或内嵌大图逐张解码完成（或失败）时立刻重算高度，不等慢图和追踪像素全部结束才撑开
+    d.addEventListener('load', fit, true)
+    d.addEventListener('error', fit, true)
+    cleanupDoc.current = () => {
+      d.removeEventListener('load', fit, true)
+      d.removeEventListener('error', fit, true)
+    }
     if (IS_WEBKIT) {
       // WebKit 内核（macOS / Linux）不让我们在这个不允许脚本的正文框里收点击事件，下面那个监听根本不会被叫到。
       // 改成让链接自己跳：去掉 target（带着它点了没反应），地址补全；正文框一发起跳转，后端（lib.rs 的 on_navigation）拦下来发 mail-link。
@@ -736,6 +750,43 @@ function MailBody({ m }: { m: MsgFull }) {
       e.preventDefault()
       openLink(fullHref(a.getAttribute('href') || ''), a.textContent || '', a.ownerDocument)
     })
+  }, [fitDoc])
+
+  // srcDoc 的 HTML 在内存里十几毫秒就解析完了，但 iframe 的 onLoad 要等所有远程图片和追踪像素下完或超时（慢时几十秒）才触发。
+  // 这里在新文档的 DOM 一就绪就立刻量高度并挂上 ResizeObserver，只做启动时的短帧握手，不设常驻轮询
+  useEffect(() => {
+    if (!doc) return
+    const prev = boundDoc.current
+    let raf = 0
+    let tries = 0
+    let onReady: (() => void) | null = null
+    let waitingDoc: Document | null = null
+    const probe = () => {
+      const d = frame.current?.contentDocument
+      if (d && d !== prev && d.querySelector('meta[http-equiv="Content-Security-Policy"]')) {
+        if (d.readyState === 'loading') {
+          if (d.body) fitDoc(d)
+          waitingDoc = d
+          onReady = () => initDoc(d)
+          d.addEventListener('DOMContentLoaded', onReady, { once: true })
+        } else {
+          initDoc(d)
+        }
+        return
+      }
+      if (++tries < 60) raf = requestAnimationFrame(probe)
+    }
+    raf = requestAnimationFrame(probe)
+    return () => {
+      cancelAnimationFrame(raf)
+      if (waitingDoc && onReady) waitingDoc.removeEventListener('DOMContentLoaded', onReady)
+    }
+  }, [doc, fitDoc, initDoc])
+
+  // 兜底：所有子资源彻底载入后再核对一次最终高度
+  const onLoad = () => {
+    const d = frame.current?.contentDocument
+    if (d) initDoc(d)
   }
 
   if (!m.html) {
